@@ -1,0 +1,320 @@
+{
+ "v": 1,
+ "store": {
+  "name": "OrangeCat.shop",
+  "email": "orangecatshop3@gmail.com",
+  "test": true,
+  "open": true,
+  "niche": "Home organization",
+  "returnsDays": 30,
+  "usOnly": true
+ },
+ "products": [
+  {
+   "id": "1668792648536166400",
+   "title": "Jewelry Box Red Apple Christmas Gift Necklace Eternal",
+   "about": "Treatment Process: Electroplating\nColor: necklace (silver) card Apple box, necklace (gold) card Apple box, necklace (silver) Apple box, necklace (gold) Apple box\nApplicable people: women\nPendant material: Copper White gold plated\nChain style: clavicle chain\nMaterial: Copper",
+   "images": [
+    "https://cf.cjdropshipping.com/f1310ed7-deb7-4e46-93e2-69ef171fa2ea.jpg",
+    "https://cf.cjdropshipping.com/ceadac84-fb5b-4326-b0df-8f50665a10f0.png?bid=2406180358271943600",
+    "https://cf.cjdropshipping.com/da1d9828-9a82-447d-a70f-d97860fb3d9d.jpg",
+    "https://cf.cjdropshipping.com/bde3890f-cec3-4588-aaec-ad31694e6d8e.jpg",
+    "https://cf.cjdropshipping.com/0bf3f53b-74af-4036-98f1-b94474726376.jpg",
+    "https://cf.cjdropshipping.com/a80380f2-d13d-4641-9357-cadc8cb04d5b.jpg"
+   ],
+   "price": 43.99,
+   "days": [
+    4,
+    10
+   ],
+   "from": "US",
+   "variants": [
+    {
+     "id": "1699615145128894464",
+     "name": "LOVER necklace silver card box",
+     "image": "https://cf.cjdropshipping.com/f82ab1db-e90f-45ab-95b0-811b6bb61eff.png?bid=2406180358411940500",
+     "buy": "https://buy.stripe.com/test_bJe8wRdA348o27g1SOco000"
+    },
+    {
+     "id": "1699615145200197632",
+     "name": "LOVER necklace gold card box E",
+     "image": "https://cf.cjdropshipping.com/e4eaab57-a84b-4cd0-8d22-3f95a5a679cd.png?bid=2406180358431949400",
+     "buy": "https://buy.stripe.com/test_14AcN7anRbAQ8vE0OKco001"
+    }
+   ]
+  },
+  {
+   "id": "1467317337685364736",
+   "title": "Electric Vacuum Cupping Massage Body Cups Anti-Cellulite Therapy",
+   "about": "Product Name: Smart Breathing Massager\nMode of operation:Physical massage\nSuction strength: a total of 12 gears\nHot compress intensity: A total of 12 levels\nInput voltage: 3.7v\nRated power: 5w",
+   "images": [
+    "https://cf.cjdropshipping.com/02be9439-bcc3-46c2-a09e-6b299f8577a7.jpg",
+    "https://cf.cjdropshipping.com/928ec2ea-08aa-41e1-9c36-5456740667f4.jpg",
+    "https://cf.cjdropshipping.com/7235faea-bf51-4f1f-b5aa-c21ce2dc6427.png",
+    "https://cf.cjdropshipping.com/da4b3dd7-475d-4d07-8f9e-780f498371be.jpg",
+    "https://cf.cjdropshipping.com/a7277d06-4ef6-4972-9b1d-eb322246b06f.png",
+    "https://cf.cjdropshipping.com/ccb1311b-45dd-4c7f-bcd8-2447fdee25e6.jpg"
+   ],
+   "price": 39.99,
+   "days": [
+    4,
+    10
+   ],
+   "from": "US",
+   "variants": [
+    {
+     "id": "1467317337777639427",
+     "name": "",
+     "image": "https://cf.cjdropshipping.com/a90bdaad-aaeb-4978-9a4d-07517c30079f.jpg",
+     "buy": "https://buy.stripe.com/test_4gM14p67BawMfY61SOco002"
+    }
+   ]
+  },
+  {
+   "id": "FBD229E3-C8F2-407C-879D-BD3FEA63BB92",
+   "title": "BBQ Healthy Kitchen Cooking Oil Vinegar Spray Bottle",
+   "about": "1. It is suitable for oil, vinegar, soy sauce, lemon juice or wine. It needs to squeeze the pump several times for the first use.\n2. Please allow slight measuring deviation due to manual measurement.\n3.Clean and dry with detergent for the first time of use, and let it dry in a cool place.\nProduct Name: ABS + glass oil and a vinegar spray bottle\nMaterial: ABS+high white glass\nSize: 4cm in diameter, 17.5cm in height, single capacity 100ml",
+   "images": [
+    "https://cf.cjdropshipping.com/15945696/6513610177776.jpg",
+    "https://cf.cjdropshipping.com/20200714/1736360314153.jpg",
+    "https://cf.cjdropshipping.com/20200714/1419958605556.jpg",
+    "https://cf.cjdropshipping.com/20200714/4008930249537.jpg",
+    "https://cf.cjdropshipping.com/20200714/501069077406.jpg",
+    "https://oss-cf.cjdropshipping.com/product/2024/12/27/02/884ba26d-f441-426b-8cb6-500b40b2564c.jpg"
+   ],
+   "price": 19.99,
+   "days": [
+    4,
+    10
+   ],
+   "from": "US",
+   "variants": [
+    {
+     "id": "43151312-68D1-439E-ADE5-1580180791DD",
+     "name": "",
+     "image": "https://cf.cjdropshipping.com/20200714/1087922299528.jpg",
+     "buy": "https://buy.stripe.com/test_7sY5kF2VpawMcLU9lgco003"
+    }
+   ]
+  },
+  {
+   "id": "1689541558858686464",
+   "title": "Wooden Date Night Dice Wooden Date Night Ideas",
+   "about": "Material Type: Wooden\nColor: Date night dice-with 5 dice, date night dice suit-black bag\nStyle: modern simplicity\nBoard thickness: 0.6cm\nProduct size: 16 * 10cm\nBlack bag size: 20 * 15cm",
+   "images": [
+    "https://oss-cf.cjdropshipping.com/product/2024/01/04/03/3f0d7ae1-3ca3-4db4-a049-38038e4dbc2c.jpg?cid=2503260607271936102",
+    "https://oss-cf.cjdropshipping.com/product/2024/01/04/03/c29fd91a-8421-44c5-8cae-50ed42a65bd5.jpg",
+    "https://oss-cf.cjdropshipping.com/product/2023/11/08/09/c36a4d20-d27d-4cfc-952f-0fe3b5611fc9.jpg?bid=2406190131001944200",
+    "https://oss-cf.cjdropshipping.com/product/2023/11/08/09/56ef8965-6924-4ef8-9567-98b948c6391c.jpg",
+    "https://oss-cf.cjdropshipping.com/product/2024/01/04/03/3f0d7ae1-3ca3-4db4-a049-38038e4dbc2c.jpg",
+    "https://oss-cf.cjdropshipping.com/product/2023/11/08/09/cfc7648b-630d-4bea-9942-b78fa5982f23.jpg"
+   ],
+   "price": 19.99,
+   "days": [
+    4,
+    10
+   ],
+   "from": "US",
+   "variants": [
+    {
+     "id": "1689541558959349760",
+     "name": "Date Night Dice With 5 Dice",
+     "image": "https://oss-cf.cjdropshipping.com/product/2023/11/08/09/cfc7648b-630d-4bea-9942-b78fa5982f23.jpg?bid=2406190130521941900",
+     "buy": "https://buy.stripe.com/test_bJe5kF53x8oEfY69lgco004"
+    },
+    {
+     "id": "1689541559043235840",
+     "name": "Date Night Dice Suit Black Bag",
+     "image": "https://oss-cf.cjdropshipping.com/product/2023/11/08/09/9b23bfee-2ca7-473a-9164-ef360da95cc3.jpg?bid=2406190130541947400",
+     "buy": "https://buy.stripe.com/test_eVq28t53x34kdPYfJEco005"
+    }
+   ]
+  },
+  {
+   "id": "1446288400226324480",
+   "title": "Pyramid Decoration Natural Crystal Gravel Energy Tower",
+   "about": "Material: Crystal Epoxy\nProcess: Epoxy\nCategory: Resin Crafts\nHanging form: ornaments\nModeling: Geometry\nSize: 6CM",
+   "images": [
+    "https://cf.cjdropshipping.com/f23e8554-7dd8-45d6-9e51-7027030debc9.jpg",
+    "https://cf.cjdropshipping.com/a83f534f-5a16-407d-8654-3e094edafaf4.jpg",
+    "https://cf.cjdropshipping.com/e325e884-a537-4c94-9522-cb7dcde230db.jpg",
+    "https://cf.cjdropshipping.com/9d3c4480-e70e-4dd4-81ea-73b22b0fa63d.jpg",
+    "https://cf.cjdropshipping.com/1a23ab26-6d77-4996-a3af-fd5793d5e1b8.jpg",
+    "https://cf.cjdropshipping.com/c08a0bc1-9c8c-40d3-b0bc-cad1560c0d21.jpg"
+   ],
+   "price": 26.99,
+   "days": [
+    4,
+    10
+   ],
+   "from": "US",
+   "variants": [
+    {
+     "id": "1453597893834444801",
+     "name": "Green tree / 1PC",
+     "image": "https://oss-cf.cjdropshipping.com/product/2025/04/21/07/ee6361e7-b08c-4a6a-84bb-326f6d40b831.jpg",
+     "buy": "https://buy.stripe.com/test_9B6bJ3anRcEUfY60OKco006"
+    },
+    {
+     "id": "1453597893830250496",
+     "name": "Purple green / 1PC",
+     "image": "https://cf.cjdropshipping.com/e030aa5a-3e42-4ef7-890b-24671643e30b.jpg?bid=1794907849710120960",
+     "buy": "https://buy.stripe.com/test_7sY8wR8fJ7kA8vE2WSco007"
+    }
+   ]
+  },
+  {
+   "id": "1791643240295305216",
+   "title": "PHOFAY Juicy Lip Oil",
+   "about": "Net Weight: 4.8 ML\nFunctions: Ultra-moisturizing, Non-sticky\n1* Juicy Lip Oil",
+   "images": [
+    "https://cf.cjdropshipping.com/17242848/1826468332749197312.jpg",
+    "https://cf.cjdropshipping.com/17242848/1826468334846349312.jpg",
+    "https://cf.cjdropshipping.com/e60a1dca-f252-456a-87d8-31656024bb3a.png",
+    "https://oss-cf.cjdropshipping.com/product/2024/11/07/03/7ff95cc3-a8ae-4da2-957e-54a5a077cb15.jpg",
+    "https://cf.cjdropshipping.com/17242848/1826468335832010752.jpg",
+    "https://oss-cf.cjdropshipping.com/product/2024/09/29/01/91824d44-05b1-468c-991f-f14e80ce0405.jpg"
+   ],
+   "price": 15.99,
+   "days": [
+    4,
+    10
+   ],
+   "from": "US",
+   "variants": [
+    {
+     "id": "2407200337031624200",
+     "name": "07",
+     "image": "https://oss-cf.cjdropshipping.com/product/2024/11/07/03/7ff95cc3-a8ae-4da2-957e-54a5a077cb15.jpg",
+     "buy": "https://buy.stripe.com/test_7sYeVf1RldIY7rA550co008"
+    },
+    {
+     "id": "2407200337031623900",
+     "name": "05",
+     "image": "https://oss-cf.cjdropshipping.com/product/2024/11/07/03/0a4660f3-4ff2-4e5a-aab6-16d6e490140b.jpg",
+     "buy": "https://buy.stripe.com/test_8x28wR67B9sIbHQeFAco009"
+    },
+    {
+     "id": "2407200337031624400",
+     "name": "08",
+     "image": "https://oss-cf.cjdropshipping.com/product/2024/11/07/03/65a3fb4f-ddab-42dc-8144-2bc535d609c7.jpg",
+     "buy": "https://buy.stripe.com/test_7sY8wRdA334kaDM9lgco00a"
+    },
+    {
+     "id": "2407200337031624000",
+     "name": "06",
+     "image": "https://oss-cf.cjdropshipping.com/product/2024/11/07/03/23e7cb49-e19d-4578-b1ad-d12e2dbbb105.jpg",
+     "buy": "https://buy.stripe.com/test_9B63cx67BdIYh2a8hcco00b"
+    }
+   ]
+  },
+  {
+   "id": "1410150269471297536",
+   "title": "Colorful Rabbit Silicone Night Light Led Cute Charging",
+   "about": "Additional function: warm light white light double color light\nItem No.: Yutu Silicone Lamp\nVoltage ≤36V (V)\nShade material: silicone\nSize: 147×90×98 (mm)\nSwitch type: touch",
+   "images": [
+    "https://cf.cjdropshipping.com/b609e4a5-9b62-4aee-9aaa-95afda030691.jpg",
+    "https://cf.cjdropshipping.com/ff5be2d9-585d-4587-bcca-498bc75a6e96.jpg",
+    "https://cf.cjdropshipping.com/b61ea54d-5bb8-4901-a8e4-4ad6cca73a6f.jpg",
+    "https://cf.cjdropshipping.com/8c888603-c936-45ea-9cbf-c6352074136b.jpg",
+    "https://cf.cjdropshipping.com/2b72336e-0d59-45dc-814e-fd4055fafd30.jpg",
+    "https://oss-cf.cjdropshipping.com/product/2025/11/09/02/504ec158-35a2-4f5a-bd97-dd1863c3ea9f.jpg"
+   ],
+   "price": 31.99,
+   "days": [
+    4,
+    10
+   ],
+   "from": "US",
+   "variants": [
+    {
+     "id": "1410150270901555200",
+     "name": "",
+     "image": "https://cf.cjdropshipping.com/8c888603-c936-45ea-9cbf-c6352074136b.jpg",
+     "buy": "https://buy.stripe.com/test_14AaEZ1RlgVaaDMbtoco00c"
+    }
+   ]
+  },
+  {
+   "id": "1441219130710691840",
+   "title": "Rehabilitation Lajin Band Yoga Stretch Band Auxiliary Ligament",
+   "about": "Product category: Stretching belt/yoga rope\nMaterial: neoprene\nSpecification: average size\nApplicable scenario: fitness equipment, fitness and beauty, dance\nLength: 155 cm /61 in\nRubber stretch belt*1",
+   "images": [
+    "https://cf.cjdropshipping.com/f366bea0-4351-4545-8fe6-2ef913b4705f.jpg",
+    "https://cf.cjdropshipping.com/df1a717d-6330-4dcc-b71e-f9a911b040fd.jpg",
+    "https://cf.cjdropshipping.com/100923ab-d162-4ca9-a888-2d684521adc9.jpg",
+    "https://cf.cjdropshipping.com/330f910b-00b9-466a-ac83-3b4d1bd681bd.jpg",
+    "https://cf.cjdropshipping.com/07310606-1910-4ea4-8176-da8f85cb9b70.jpg",
+    "https://cf.cjdropshipping.com/078b0aad-6d12-437e-9590-71e413e2717e.jpg"
+   ],
+   "price": 17.99,
+   "days": [
+    4,
+    10
+   ],
+   "from": "US",
+   "variants": [
+    {
+     "id": "1441219130832326656",
+     "name": "",
+     "image": "https://cf.cjdropshipping.com/100923ab-d162-4ca9-a888-2d684521adc9.jpg",
+     "buy": "https://buy.stripe.com/test_6oU7sNcvZ6gwh2afJEco00d"
+    }
+   ]
+  },
+  {
+   "id": "1585136182898470912",
+   "title": "Tungsten Steel Striker Of Window Breaker Safety Hammer",
+   "about": "Material: ABS+PC tungsten steel stainless steel 420J2\nColor: black, white, pink, orange\nNet weight: 29g\nSize: 77.25 * 36.4 * 22.5mm\nWindow breaker * 1\nColor box * 1",
+   "images": [
+    "https://cf.cjdropshipping.com/a3888c42-fade-4910-862f-73fc2792f5eb.jpg",
+    "https://cf.cjdropshipping.com/c5d329ff-0008-4d9c-8e9a-e2a6281729d3.jpg",
+    "https://cf.cjdropshipping.com/2bfbe261-5e33-49dd-836e-c98de677d039.jpg",
+    "https://cf.cjdropshipping.com/23f8b842-18ee-40c5-956f-3c98f6c845d1.jpg",
+    "https://cf.cjdropshipping.com/c9bd1b5d-f59a-4cdb-962a-3d7e174c348c.jpg",
+    "https://cf.cjdropshipping.com/bd4eb486-3f70-4fc7-8b2a-d256153f3826.jpg"
+   ],
+   "price": 18.99,
+   "days": [
+    4,
+    10
+   ],
+   "from": "US",
+   "variants": [
+    {
+     "id": "1585136182936219648",
+     "name": "",
+     "image": "https://cf.cjdropshipping.com/23f8b842-18ee-40c5-956f-3c98f6c845d1.jpg",
+     "buy": "https://buy.stripe.com/test_14A7sNanR7kA5jsapkco00e"
+    }
+   ]
+  },
+  {
+   "id": "1428891025237217280",
+   "title": "Product Car HUD HD Head-up Display",
+   "about": "Material: ABS+PC\nType: On-board computer monitor\nApplicable models: GM\nScreen type: LED\nScreen size: 2.4 inches\nAppearance size: 63.8*61.7*47.1 (mm)",
+   "images": [
+    "https://cf.cjdropshipping.com/3c5a48cd-9fd4-47e2-86ef-19fe8c438220.jpg",
+    "https://cf.cjdropshipping.com/7f809f08-24e9-4558-a88c-36d0e480f8a9.png",
+    "https://cf.cjdropshipping.com/bfa433f8-dbd9-4661-81ea-2fd88781b13c.png",
+    "https://cf.cjdropshipping.com/12e50216-d831-417b-9995-0320eb0ab48a.jpg",
+    "https://cf.cjdropshipping.com/cff637c2-634b-4212-8e4b-54ce8a127a05.png",
+    "https://cf.cjdropshipping.com/0af00373-a35a-4b72-b27f-711691e2da74.png"
+   ],
+   "price": 35.99,
+   "days": [
+    4,
+    10
+   ],
+   "from": "US",
+   "variants": [
+    {
+     "id": "1460537499309969408",
+     "name": "",
+     "image": "https://cf.cjdropshipping.com/12e50216-d831-417b-9995-0320eb0ab48a.jpg",
+     "buy": "https://buy.stripe.com/test_4gMaEZ53xgVa13ccxsco00f"
+    }
+   ]
+  }
+ ]
+}
