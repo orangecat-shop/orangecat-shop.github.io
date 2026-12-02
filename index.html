@@ -1,1716 +1,385 @@
-/** @OnlyCurrentDoc */
-/**
- * OrangeCat store bot: runs your own store.  Version 1.0
- *
- * Lives in the same Apps Script project as Code.gs (the hub), with an HTML file named Store (the store page).
- *
- * Every 10 minutes:
- *  Scout and Lab  find products on CJdropshipping that ship from US warehouses and pass a profit and safety
- *                 check, then list them with Stripe checkout links on your store page (hosted free by GitHub Pages).
- *  Pilot          sees each paid Stripe order, buys it from CJ with your CJ balance, emails the customer,
- *                 sends tracking when it ships, and sends a delay notice if it runs late.
- *  Shield         keeps every supplier payment inside your limits and holds anything that would lose money.
- *  Every sale, fee, supplier cost, refund and payout goes to the dashboard and Discord.
- *
- * Money rules:
- *  - It starts in test mode: Stripe test cards, no supplier orders, no real money.
- *  - Live mode starts only when you type "go live" (OrangeCat > Store bot > Go live).
- *  - It never refunds customers, never moves money out of Stripe, and never adds money to CJ.
- *    Stripe pays out to your bank on its own schedule. You add money to your CJ balance yourself.
- *  - It pays CJ only after a customer has paid, and only inside Shield's limits.
- *
- * Privacy: customer names, addresses and emails stay in Stripe. The bot reads them when it needs them
- * (to ship with CJ, to email the customer) and never writes them to the Sheet.
- *
- * Keys live in Script properties, never in the Sheet: STORE_STRIPE_KEY_TEST, STORE_STRIPE_KEY_LIVE,
- * STORE_CJ_KEY, STORE_GITHUB_TOKEN.
- */
-
-var STORE = {
-  VERSION: '1.0', SITE: 'store', BOT: 'Store bot', TICK_MINUTES: 10,
-  STRIPE: 'https://api.stripe.com/v1', STRIPE_VERSION: '2025-03-31.basil',
-  CJ: 'https://developers.cjdropshipping.com/api2.0/v1', CJ_GAP_MS: 1100,   // free CJ accounts: one call a second
-  GITHUB: 'https://api.github.com',
-  RUN_MS: 270000,                     // stay well inside Apps Script's 6-minute limit
-  FEE_RATE: 0.039, FEE_FIXED: 0.30,   // card fee for planning prices; real fees come from Stripe
-  MIN_STOCK: 20, MAX_VARIANTS: 4, MAX_QTY: 3, CANDIDATES: 30,
-  PAGE_MARK: '<!-- OrangeCat store page -->'
-};
-
-var STORE_HEAD = {
-  'Store catalog': ['Listing', 'Product', 'Status', 'Title', 'Variant', 'Cost', 'Shipping', 'Price', 'Profit', 'Ships from', 'Carrier',
-    'Days', 'Image', 'Images', 'About', 'Stripe product', 'Payment link', 'Link URL', 'Mode', 'Niche', 'Updated', 'Note'],
-  'Store orders': ['Order', 'Stripe session', 'Mode', 'Placed', 'Status', 'Listing', 'Item', 'Qty', 'Paid', 'Fee', 'Payment', 'Ship by',
-    'Promised by', 'CJ order', 'CJ shipment', 'Supplier cost', 'Supplier shipping', 'Tracking', 'Tracking link', 'Emails', 'Updated', 'Note']
-};
-
-var STORE_CONTROL_ROWS = [
-  ['Store email', '', 'Customers see this address on the store page and in order emails. Use your OrangeCat email.'],
-  ['Store niche', 'auto', 'auto lets Scout choose. Or type up to three search words, separated by commas (for example: desk organizer, cable box).'],
-  ['Store products', 12, 'How many different products the store shows at most.'],
-  ['Store price range ($)', '15-60', 'Lowest and highest price the store charges, shipping included.'],
-  ['Store profit per sale ($)', 8, 'Lab lists a product only if each sale leaves at least this much after the supplier, shipping and card fees.'],
-  ['Store delivery days', 10, 'Longest delivery promise, in business days. Lab skips products that ship slower.'],
-  ['Store ships from', 'US', 'US means US warehouses only: faster, fewer complaints. US,CN also allows China warehouses.'],
-  ['Store max per order ($)', 40, 'Shield: the bot never pays the supplier more than this for one order. Bigger orders wait for you.'],
-  ['Store blocked words', '', 'Extra words Lab must avoid in product names, separated by commas.']
-];
-
-// Order status inside the store bot, and what the dashboard shows for it.
-var STORE_TO_HUB = { paid: 'paid', held: 'paid', created: 'paid', ordered: 'ordered', shipped: 'shipped', delivered: 'delivered',
-  refunded: 'refunded', cancelled: 'cancelled', problem: 'problem' };
-
-// Evergreen, light, non-electric niches. Scout tries each and keeps the one with the most room.
-var STORE_NICHES = [
-  { name: 'Desk and home office', words: ['desk organizer', 'monitor stand', 'cable organizer'] },
-  { name: 'Kitchen helpers', words: ['kitchen gadget', 'spice rack', 'kitchen storage'] },
-  { name: 'Pet comfort', words: ['cat bed', 'pet grooming', 'dog leash'] },
-  { name: 'Home organization', words: ['storage box', 'closet organizer', 'drawer organizer'] },
-  { name: 'Car tidy', words: ['car organizer', 'car seat gap filler', 'car trash can'] },
-  { name: 'Plants and garden', words: ['plant pot', 'plant stand', 'garden tool'] },
-  { name: 'Bath and laundry', words: ['bathroom organizer', 'shower caddy', 'laundry basket'] },
-  { name: 'Home workout', words: ['yoga mat', 'resistance band', 'jump rope'] },
-  { name: 'Travel gear', words: ['packing cubes', 'travel organizer', 'toiletry bag'] },
-  { name: 'Cozy home', words: ['throw pillow cover', 'candle holder', 'wall decor'] }
-];
-
-// Lab never lists products that mention these. Brands and characters (no knock-offs), and products that need
-// safety testing, licences or special shipping. Matched as whole words.
-var STORE_BLOCKED = [
-  'disney', 'marvel', 'pokemon', 'nintendo', 'hello kitty', 'sanrio', 'kuromi', 'cinnamoroll', 'nike', 'adidas', 'gucci',
-  'louis vuitton', 'chanel', 'rolex', 'supreme', 'star wars', 'harry potter', 'barbie', 'lego', 'stanley', 'yeti', 'owala',
-  'labubu', 'squishmallow', 'bluey', 'minecraft', 'mickey', 'minnie', 'spiderman', 'spider man', 'batman', 'lilo', 'elsa',
-  'nfl', 'nba', 'fifa', 'ugg', 'crocs', 'jibbitz', 'dyson', 'tesla', 'bmw', 'mercedes', 'airpods', 'iphone', 'apple watch',
-  'samsung', 'playstation', 'xbox', 'replica', 'dupe', 'inspired', '1:1',
-  'baby', 'babies', 'infant', 'toddler', 'kids', 'kid', 'children', 'child', 'teether', 'pacifier', 'crib', 'stroller',
-  'car seat', 'helmet', 'supplement', 'vitamin', 'capsule', 'pill', 'pills', 'medicine', 'medical', 'cbd', 'hemp', 'nicotine',
-  'vape', 'e cig', 'cigarette', 'tobacco', 'cannabis', 'knife', 'knives', 'blade', 'dagger', 'sword', 'machete', 'gun',
-  'pistol', 'rifle', 'airsoft', 'ammo', 'ammunition', 'holster', 'taser', 'stun', 'pepper spray', 'crossbow', 'slingshot',
-  'brass knuckles', 'battery', 'batteries', 'lithium', 'rechargeable', 'power bank', 'e bike', 'scooter', 'hoverboard',
-  'wireless charger', 'fast charger', 'usb charger', 'car charger', 'eu plug', 'uk plug', 'us plug', 'plug in',
-  'laser pointer', 'face cream', 'eye cream', 'skin cream', 'serum', 'lotion', 'whitening', 'skincare', 'skin care',
-  'contact lens', 'eyelash glue', 'hair dye', 'tattoo', 'sexy', 'sex', 'erotic', 'adult', 'lingerie', 'condom', 'vibrator',
-  'food', 'snack', 'seeds', 'pesticide', 'fertilizer', 'drone', 'spy', 'hidden camera', 'gps tracker', 'lock pick'
-];
-var STORE_BLOCKED_CATEGORIES = /toy|baby|kid|mother|maternity|health|medical|beauty|cosmetic|sexual|adult|electronic|phone|computer|battery/i;
-
-var US_STATES = { AL: 'Alabama', AK: 'Alaska', AZ: 'Arizona', AR: 'Arkansas', CA: 'California', CO: 'Colorado', CT: 'Connecticut',
-  DE: 'Delaware', DC: 'District of Columbia', FL: 'Florida', GA: 'Georgia', HI: 'Hawaii', ID: 'Idaho', IL: 'Illinois', IN: 'Indiana',
-  IA: 'Iowa', KS: 'Kansas', KY: 'Kentucky', LA: 'Louisiana', ME: 'Maine', MD: 'Maryland', MA: 'Massachusetts', MI: 'Michigan',
-  MN: 'Minnesota', MS: 'Mississippi', MO: 'Missouri', MT: 'Montana', NE: 'Nebraska', NV: 'Nevada', NH: 'New Hampshire',
-  NJ: 'New Jersey', NM: 'New Mexico', NY: 'New York', NC: 'North Carolina', ND: 'North Dakota', OH: 'Ohio', OK: 'Oklahoma',
-  OR: 'Oregon', PA: 'Pennsylvania', RI: 'Rhode Island', SC: 'South Carolina', SD: 'South Dakota', TN: 'Tennessee', TX: 'Texas',
-  UT: 'Utah', VT: 'Vermont', VA: 'Virginia', WA: 'Washington', WV: 'West Virginia', WI: 'Wisconsin', WY: 'Wyoming' };
-
-// What the restricted Stripe key must be able to read. Write access is checked the first time the bot lists a product.
-var STRIPE_CHECKS = [
-  ['/checkout/sessions', 'Checkout Sessions: Read'], ['/payment_links', 'Payment Links: Write'], ['/products', 'Products: Write'],
-  ['/prices', 'Prices: Write'], ['/payment_intents', 'PaymentIntents: Read'], ['/refunds', 'Charges and Refunds: Read'],
-  ['/disputes', 'Disputes: Read'], ['/payouts', 'Payouts: Read']
-];
-
-/* ───────────────────────── menu and setup ───────────────────────── */
-
-function storeMenu_(ui) {
-  return ui.createMenu('Store bot')
-    .addItem('1. Connect Stripe', 'storeConnectStripe')
-    .addItem('2. Connect CJdropshipping', 'storeConnectCJ')
-    .addItem('3. Connect the store website (GitHub)', 'storeConnectGitHub')
-    .addItem('4. Start the store in test mode', 'storeStart')
-    .addSeparator()
-    .addItem('Find products now', 'storeFindProducts')
-    .addItem('Publish the store page again', 'storePublishNow')
-    .addItem('Store status', 'storeStatus')
-    .addSeparator()
-    .addItem('Go live', 'storeGoLive')
-    .addItem('Back to test mode', 'storeBackToTest');
+<!DOCTYPE html>
+<!-- OrangeCat store page -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>OrangeCat.shop</title>
+<meta name="description" content="OrangeCat.shop: useful things with free US shipping, honest delivery dates and easy returns.">
+<meta name="referrer" content="no-referrer">
+<meta name="color-scheme" content="dark">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Cpath d='M10 26 14 6 26 18Z M38 18 50 6 54 26Z' fill='%23e97d35'/%3E%3Cellipse cx='32' cy='36' rx='24' ry='21' fill='%23e97d35'/%3E%3Cellipse cx='24' cy='35' rx='3' ry='4' fill='%23170c05'/%3E%3Cellipse cx='40' cy='35' rx='3' ry='4' fill='%23170c05'/%3E%3C/svg%3E">
+<style>
+/* VOICE a small shop you can trust with twenty dollars: plain words, real dates, nothing pushy
+   IDEA the OrangeCat counter after dark: each product sits on its own warm paper tile under the lamp
+   COLOUR black ground, warm charcoal shelf #120E0C, ink #F4ECE5, lamp orange #E97D35 only for buying, paper #F3ECE4 tiles
+   TYPE the device's own sans (fast, no font requests): 800 for names, 700 for prices, 400 for reading
+   LAYOUT header, a two-line promise, then the products; one product per page with photos left, decision right; one column on phones */
+:root{
+  --night:#000;--shelf:#120e0c;--edge:rgba(255,236,222,.12);--ink:#f4ece5;--ink2:#b9ada5;--ink3:#8f8279;
+  --lamp:#e97d35;--lamp-hi:#f39252;--lamp-ink:#170c05;--paper:#f3ece4;--paper-edge:#e2d5c9;--test:#f3b54a;
 }
+*{box-sizing:border-box;min-width:0}
+html{-webkit-text-size-adjust:100%}
+body{margin:0;background:var(--night);color:var(--ink);font:16px/1.6 system-ui,-apple-system,"Segoe UI",Roboto,"Helvetica Neue",Arial,sans-serif;-webkit-font-smoothing:antialiased}
+body::before{content:"";position:fixed;left:50%;top:-38vmax;width:110vmax;height:70vmax;transform:translateX(-50%);border-radius:50%;
+  background:radial-gradient(closest-side,rgba(233,125,53,.11),transparent 72%);pointer-events:none;z-index:0}
+a{color:inherit}
+h1,h2,h3,p,ul{margin:0}
+img{display:block}
+:focus-visible{outline:2px solid var(--lamp);outline-offset:3px;border-radius:6px}
+#main:focus{outline:none}
+.wrap{position:relative;z-index:1;max-width:1180px;margin:0 auto;padding:0 max(20px,4vw)}
 
-// Called by the hub's Set up or repair. Adds the store tabs and settings; never starts anything.
-function storeSetup_() {
-  var ss = ss_();
-  Object.keys(STORE_HEAD).forEach(function (name) {
-    var head = STORE_HEAD[name];
-    var sh = ss.getSheetByName(name) || ss.insertSheet(name);
-    if (sh.getLastRow() === 0) sh.getRange(1, 1, 1, head.length).setValues([head]);
-    else {
-      var cur = sh.getRange(1, 1, 1, head.length).getValues()[0].map(str_);
-      if (cur.join('|') !== head.join('|')) throw new Error('The "' + name + '" tab has different headings than expected. Rename that tab, then run Set up again.');
-    }
-    sh.setFrozenRows(1);
-    sh.getRange(1, 1, 1, head.length).setFontWeight('bold');
-  });
-  var money = '$#,##0.00;-$#,##0.00', when = 'yyyy-mm-dd hh:mm';
-  var fmt = { 'Store catalog': { 6: money, 7: money, 8: money, 9: money, 21: when },
-    'Store orders': { 4: when, 9: money, 10: money, 12: when, 13: when, 16: money, 17: money, 21: when } };
-  Object.keys(fmt).forEach(function (name) {
-    var sh = ss.getSheetByName(name), n = Math.max(1, sh.getMaxRows() - 1);
-    Object.keys(fmt[name]).forEach(function (col) { sh.getRange(2, Number(col), n, 1).setNumberFormat(fmt[name][col]); });
-  });
-  var have = {};
-  rows_('Controls').forEach(function (r) { have[String(r[0]).trim()] = true; });
-  var add = STORE_CONTROL_ROWS.filter(function (r) { return !have[r[0]]; });
-  var ctl = ss.getSheetByName('Controls');
-  if (add.length) ctl.getRange(ctl.getLastRow() + 1, 1, add.length, 3).setValues(add);
+.testbar{position:relative;z-index:2;background:var(--test);color:#241503;font-size:14px;line-height:1.45;padding:9px max(20px,4vw);text-align:center}
+.testbar b{font-weight:750}
+
+.top{display:flex;align-items:center;justify-content:space-between;gap:18px;padding:22px 0 10px}
+.brand{display:flex;align-items:center;gap:10px;text-decoration:none;font-weight:800;font-size:19px;letter-spacing:-.01em}
+.brand svg{width:38px;height:38px;flex:none}
+.links{display:flex;gap:20px;font-size:15px;color:var(--ink2)}
+.links a{text-decoration:none}
+.links a:hover{color:var(--ink);text-decoration:underline;text-underline-offset:4px}
+
+.intro{padding:clamp(28px,6vw,64px) 0 clamp(22px,4vw,36px);max-width:44rem}
+.intro h1{font-size:clamp(30px,5.2vw,54px);line-height:1.06;font-weight:800;letter-spacing:-.025em}
+.intro p{margin-top:14px;font-size:clamp(16px,1.9vw,19px);color:var(--ink2);max-width:36rem}
+.state{color:var(--ink2);padding:8px 0 28px}
+.state:empty{display:none}
+
+.grid{list-style:none;padding:0;display:grid;grid-template-columns:repeat(auto-fill,minmax(min(46%,232px),1fr));gap:clamp(14px,2.4vw,28px);padding-bottom:56px}
+.tile a{display:block;text-decoration:none}
+.ph{display:block;aspect-ratio:1/1;background:var(--paper);border-radius:14px;overflow:hidden;box-shadow:inset 0 0 0 1px var(--paper-edge)}
+.ph img{width:100%;height:100%;object-fit:contain;mix-blend-mode:multiply;transition:transform .5s ease}
+.tile a:hover .ph img{transform:scale(1.035)}
+.tile .nm{display:block;margin-top:12px;font-weight:650;font-size:15.5px;line-height:1.35}
+.tile .pr{display:block;margin-top:3px;color:var(--ink2);font-size:15px}
+.tile .pr b{color:var(--ink);font-weight:700}
+
+.back{display:inline-block;margin:18px 0 22px;color:var(--ink2);text-decoration:none;font-size:15px}
+.back:hover{color:var(--ink);text-decoration:underline;text-underline-offset:4px}
+.pv{display:grid;grid-template-columns:minmax(0,1.08fr) minmax(0,1fr);gap:clamp(22px,4.5vw,64px);align-items:start;padding-bottom:64px}
+.gallery .ph{border-radius:18px}
+.thumbs{display:flex;gap:10px;margin-top:12px;flex-wrap:wrap}
+.thumbs button{width:64px;height:64px;padding:0;border:0;border-radius:10px;background:var(--paper);overflow:hidden;cursor:pointer;opacity:.62;box-shadow:inset 0 0 0 1px var(--paper-edge)}
+.thumbs button[aria-pressed="true"]{opacity:1;box-shadow:0 0 0 2px var(--lamp)}
+.thumbs img{width:100%;height:100%;object-fit:contain;mix-blend-mode:multiply}
+.info h1{font-size:clamp(26px,3.4vw,38px);line-height:1.12;font-weight:800;letter-spacing:-.02em}
+.price{margin-top:12px;font-size:20px}
+.price b{font-weight:750}
+.price span{color:var(--ink2);font-size:16px;margin-left:8px}
+.opts{border:0;padding:0;margin:24px 0 0}
+.opts legend{font-size:14px;color:var(--ink2);margin-bottom:9px;padding:0}
+.chips{display:flex;flex-wrap:wrap;gap:9px}
+.chips button{font:inherit;font-size:15px;color:var(--ink);background:transparent;border:1px solid var(--edge);border-radius:999px;padding:8px 15px;cursor:pointer}
+.chips button[aria-pressed="true"]{border-color:var(--lamp);background:rgba(233,125,53,.13)}
+.buybar{margin-top:26px}
+.buy{display:flex;align-items:center;justify-content:center;gap:10px;min-height:54px;border-radius:14px;background:var(--lamp);color:var(--lamp-ink);
+  font-weight:750;font-size:17px;text-decoration:none;transition:background .2s ease}
+.buy:hover{background:var(--lamp-hi)}
+.buy[aria-disabled="true"]{background:#3a302b;color:var(--ink3);pointer-events:none}
+.eta{margin-top:16px;padding:14px 16px;border-radius:12px;background:var(--shelf);border:1px solid var(--edge);font-size:15px;line-height:1.5}
+.eta b{font-weight:700}
+.about{margin-top:24px;padding-left:20px;color:var(--ink2);font-size:15.5px;line-height:1.65}
+.about li+li{margin-top:4px}
+.fine{margin-top:20px;font-size:14px;color:var(--ink3);line-height:1.55}
+.fine a{color:var(--ink2)}
+
+.prose{max-width:40rem;padding:clamp(28px,5vw,56px) 0 72px}
+.prose h1{font-size:clamp(28px,4vw,42px);line-height:1.1;font-weight:800;letter-spacing:-.02em;margin-bottom:22px}
+.prose h2{font-size:18px;font-weight:750;margin:30px 0 8px}
+.prose p{color:var(--ink2);margin-top:12px;font-size:16.5px;line-height:1.7}
+.prose p b{color:var(--ink);font-weight:650}
+.prose a{color:var(--ink);text-underline-offset:3px}
+.prose .lead{color:var(--ink);font-size:19px}
+
+footer{position:relative;z-index:1;border-top:1px solid var(--edge);margin-top:8px}
+footer .wrap{display:flex;flex-wrap:wrap;justify-content:space-between;gap:14px 28px;padding-top:26px;padding-bottom:40px;font-size:14px;color:var(--ink3)}
+footer nav{display:flex;flex-wrap:wrap;gap:8px 20px}
+footer a{color:var(--ink2);text-decoration:none}
+footer a:hover{color:var(--ink);text-decoration:underline;text-underline-offset:4px}
+
+@media (max-width:760px){
+  .links{gap:14px;font-size:14px}
+  .pv{grid-template-columns:1fr}
+  .thumbs{flex-wrap:nowrap;overflow-x:auto;padding:2px 2px 4px}
+  .thumbs button{flex:none;width:54px;height:54px}
+  .buybar{position:sticky;bottom:0;z-index:3;margin:20px calc(-1 * max(20px,4vw)) 0;padding:18px max(20px,4vw) calc(14px + env(safe-area-inset-bottom,0px));
+    background:linear-gradient(180deg,rgba(0,0,0,0),#000 34%)}
 }
+@media (max-width:420px){ .links a[href="#shipping"]{display:none} }
+@media (prefers-reduced-motion:reduce){ *{transition:none!important;animation:none!important} }
+.cat-eyes{transform-box:fill-box;transform-origin:center;animation:blink 7s infinite}
+@keyframes blink{0%,95%,100%{transform:scaleY(1)}97%{transform:scaleY(.1)}}
+</style>
+</head>
+<body>
+<div id="testbar" class="testbar" hidden><b>Test mode.</b> Nothing is charged. Pay with the test card 4242 4242 4242 4242, any future date and any three digits.</div>
+<div class="wrap">
+  <header class="top">
+    <a class="brand" href="#/" aria-label="OrangeCat.shop home">
+      <svg viewBox="0 0 120 120" aria-hidden="true" focusable="false">
+        <defs>
+          <linearGradient id="ocFur" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#f8ad6a"/><stop offset="1" stop-color="#dd6b1d"/></linearGradient>
+          <linearGradient id="ocFurDeep" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#ec8a3e"/><stop offset="1" stop-color="#c75c14"/></linearGradient>
+        </defs>
+        <path d="M83 105C101 106 109 94 106 81C103.5 71 94 69.5 91 76" fill="none" stroke="url(#ocFurDeep)" stroke-width="8.5" stroke-linecap="round"/>
+        <path d="M38 107C31 93 34 71 49 62.5C62 55 81 59.5 87.5 76C92.5 89 90 104 81 107Z" fill="url(#ocFur)"/>
+        <path d="M49 67.5C54 63.5 61.5 64.5 63 71.5C64.5 79 60 87.5 53.5 89C48.3 85.5 46.3 75 49 67.5Z" fill="#ffe9d6" opacity=".9"/>
+        <path d="M35.5 31L38.5 12.5L51.5 24.5Z" fill="url(#ocFur)"/><path d="M59.5 23L71.5 10.5L74 30Z" fill="url(#ocFurDeep)"/>
+        <path d="M39.6 18.5L41 26L46.3 24Z" fill="#f6c0a2"/><path d="M65 19L69.7 15.3L70.6 25Z" fill="#f6c0a2"/>
+        <ellipse cx="55" cy="38.5" rx="22" ry="18.5" fill="url(#ocFur)"/>
+        <ellipse cx="54.5" cy="46" rx="9.5" ry="6.4" fill="#ffe9d6"/>
+        <g class="cat-eyes"><ellipse cx="46.5" cy="38.5" rx="2.5" ry="3.1" fill="#2a1d14"/><ellipse cx="62.5" cy="38.5" rx="2.5" ry="3.1" fill="#2a1d14"/></g>
+        <path d="M52.7 43.3h3.6l-1.8 2.3Z" fill="#d68676"/>
+      </svg>
+      <span id="brandName">OrangeCat.shop</span>
+    </a>
+    <nav class="links" aria-label="Help"><a href="#shipping">Shipping</a><a href="#returns">Returns</a><a href="#contact">Contact</a></nav>
+  </header>
 
-function installStoreTick_() {
-  ScriptApp.getProjectTriggers().forEach(function (t) {
-    if (t.getHandlerFunction() === 'storeTick') ScriptApp.deleteTrigger(t);
-  });
-  ScriptApp.newTrigger('storeTick').timeBased().everyMinutes(STORE.TICK_MINUTES).create();
-}
+  <main id="main" tabindex="-1">
+    <section id="home">
+      <div class="intro">
+        <h1 id="headline">Useful things, shipped free.</h1>
+        <p id="promise">Free US shipping, a real delivery date before you pay, and 30-day returns.</p>
+      </div>
+      <p id="state" class="state" role="status">Loading the shop.</p>
+      <ul id="grid" class="grid" aria-label="Products"></ul>
+    </section>
 
-/* ───────────────────────── connecting accounts ───────────────────────── */
+    <section id="product" hidden>
+      <a class="back" href="#/">All products</a>
+      <div class="pv">
+        <div class="gallery">
+          <div class="ph"><img id="pvImg" alt="" referrerpolicy="no-referrer" decoding="async"></div>
+          <div class="thumbs" id="pvThumbs"></div>
+        </div>
+        <div class="info">
+          <h1 id="pvTitle"></h1>
+          <p class="price"><b id="pvPrice"></b><span>Free shipping</span></p>
+          <fieldset class="opts" id="pvOpts" hidden><legend>Choose an option</legend><div class="chips" id="pvChips"></div></fieldset>
+          <div class="buybar"><a id="pvBuy" class="buy" href="#" rel="noopener">Buy now</a></div>
+          <p class="eta" id="pvEta"></p>
+          <ul class="about" id="pvAbout"></ul>
+          <p class="fine" id="pvFine"></p>
+        </div>
+      </div>
+    </section>
 
-function storeConnectStripe() {
-  var key = askText_('Connect Stripe', 'In Stripe, open Developers > API keys and create a restricted key with the permissions from your setup steps. ' +
-    'Paste it here. A key that starts with rk_test_ connects test mode. One that starts with rk_live_ connects live mode.');
-  if (key === null) return;
-  alert_(storeSaveStripeKey_(key).message);
-}
+    <section id="page" hidden><article class="prose" id="pageBody"></article></section>
+  </main>
+</div>
 
-function storeSaveStripeKey_(key) {
-  key = String(key || '').trim();
-  if (/^sk_(test|live)_/.test(key)) return { ok: false, message: 'That is a secret key, which can do anything in your Stripe account. Make a restricted key instead (Developers > API keys > Create restricted key) and paste that one.' };
-  if (/^pk_(test|live)_/.test(key)) return { ok: false, message: 'That is a publishable key. The bot needs a restricted key, which starts with rk_test_ or rk_live_.' };
-  var m = key.match(/^rk_(test|live)_[A-Za-z0-9]{16,}$/);
-  if (!m) return { ok: false, message: 'That does not look like a Stripe restricted key. It starts with rk_test_ or rk_live_.' };
-  var mode = m[1];
-  var bal = stripe_('get', '/balance', null, { key: key });
-  if (!bal.ok) {
-    return { ok: false, message: bal.code === 401 ? 'Stripe did not recognize that key. Copy it again and paste all of it.'
-      : bal.code === 403 ? 'The key works, but it cannot read your balance. In Stripe, edit the key and set Balance to Read, then paste it here again.'
-      : 'Stripe could not use that key: ' + bal.message };
-  }
-  var missing = STRIPE_CHECKS.filter(function (c) {
-    var r = stripe_('get', c[0], { limit: 1 }, { key: key });
-    return !r.ok && r.code !== -1;
-  }).map(function (c) { return c[1]; });
-  props_().setProperty(mode === 'live' ? 'STORE_STRIPE_KEY_LIVE' : 'STORE_STRIPE_KEY_TEST', key);
-  log_(STORE.BOT, 'info', 'Stripe ' + mode + ' key connected.');
-  return { ok: true, mode: mode, missing: missing, message: 'Stripe is connected in ' + mode + ' mode.' +
-    (missing.length ? '\n\nThe key still needs: ' + missing.join(', ') + '. In Stripe, edit the key and add those. The key itself stays the same, so you do not need to paste it again.' : '') };
-}
+<footer>
+  <div class="wrap">
+    <nav aria-label="Shop policies"><a href="#shipping">Shipping</a><a href="#returns">Returns and refunds</a><a href="#privacy">Privacy</a><a href="#terms">Terms</a><a href="#contact">Contact</a></nav>
+    <span>Checkout is handled securely by Stripe.</span>
+  </div>
+</footer>
 
-function storeConnectCJ() {
-  var key = askText_('Connect CJdropshipping', 'On CJdropshipping, open My CJ > Authorization > API, and copy your API key. Paste it here.');
-  if (key === null) return;
-  alert_(storeSaveCJKey_(key).message);
-}
+<script>
+(function () {
+  'use strict';
+  var $ = function (id) { return document.getElementById(id); };
+  var data = null, current = null, chosen = 0;
 
-function storeSaveCJKey_(key) {
-  key = String(key || '').trim();
-  if (key.length < 20 || /\s/.test(key)) return { ok: false, message: 'That does not look like a CJ API key. It is a long code from My CJ > Authorization > API.' };
-  var t = cjAuth_('/authentication/getAccessToken', { apiKey: key });
-  if (!t.ok) return { ok: false, message: 'CJ did not accept that key: ' + t.message };
-  props_().setProperty('STORE_CJ_KEY', key);
-  props_().setProperty('STORE_CJ_TOKEN', JSON.stringify(t.token));
-  var bal = cjBalance_();
-  if (bal.ok) storeRecordBalance_('supplier', bal.amount, 'CJ balance reading', STORE.BOT, true);
-  log_(STORE.BOT, 'info', 'CJdropshipping connected.');
-  return { ok: true, message: 'CJdropshipping is connected.' + (bal.ok ? ' Your CJ balance is ' + money_(bal.amount) + '.' : '') };
-}
-
-function storeConnectGitHub() {
-  var repo = askText_('Connect the store website', 'Type your GitHub repository as owner/name, for example orangecat-shop/orangecat-shop.github.io');
-  if (repo === null) return;
-  var token = askText_('Connect the store website', 'Paste the fine-grained token for that repository. It starts with github_pat_ and needs Contents: Read and write.');
-  if (token === null) return;
-  alert_(storeSaveGitHub_(repo, token).message);
-}
-
-function storeSaveGitHub_(repo, token) {
-  repo = String(repo || '').trim().replace(/^https:\/\/github\.com\//i, '').replace(/\.git$/i, '').replace(/\/+$/, '');
-  if (!/^[A-Za-z0-9][A-Za-z0-9-]{0,38}\/[A-Za-z0-9._-]{1,100}$/.test(repo)) {
-    return { ok: false, message: 'Type the repository as owner/name, for example orangecat-shop/orangecat-shop.github.io' };
-  }
-  token = String(token || '').trim();
-  if (!/^(github_pat_|ghp_)[A-Za-z0-9_]{20,}$/.test(token)) return { ok: false, message: 'That does not look like a GitHub token. A fine-grained token starts with github_pat_.' };
-  var info = gh_('get', '/repos/' + repo, null, token);
-  if (!info.ok) {
-    return { ok: false, message: info.code === 404 || info.code === 403 ? 'GitHub cannot find ' + repo + ' with that token. Check the name, and that the token was made for this repository.'
-      : info.code === 401 ? 'GitHub did not accept the token. Copy it again and paste all of it.' : 'GitHub said: ' + info.message };
-  }
-  if (info.data && info.data.private) return { ok: false, message: repo + ' is private. On a free GitHub plan, the website needs a public repository. In GitHub: Settings > General > Danger Zone > Change visibility > Public.' };
-  var w = ghPut_(repo, '.nojekyll', '\n', 'Set up the store', token);
-  if (!w.ok) return { ok: false, message: 'The token cannot change files in ' + repo + ' (' + w.message + '). Give it Contents: Read and write.' };
-
-  var owner = repo.split('/')[0].toLowerCase(), name = repo.split('/')[1];
-  var url = name.toLowerCase() === owner + '.github.io' ? 'https://' + owner + '.github.io/' : 'https://' + owner + '.github.io/' + name + '/';
-  var branch = (info.data && info.data.default_branch) || 'main', note = '';
-  var pages = gh_('get', '/repos/' + repo + '/pages', null, token);
-  if (pages.ok && pages.data && pages.data.html_url) url = httpsUrl_(pages.data.html_url) || url;
-  else {
-    var made = pages.code === 404 ? gh_('post', '/repos/' + repo + '/pages', { source: { branch: branch, path: '/' } }, token) : { ok: false };
-    if (made.ok) {
-      if (made.data && made.data.html_url) url = httpsUrl_(made.data.html_url) || url;
-      note = '\n\nGitHub Pages is now on. The first time, the site can take a few minutes to appear.';
-    } else {
-      note = '\n\nOne more step in GitHub: open the repository, then Settings > Pages > Deploy from a branch > ' + branch + ' and / (root) > Save.';
-    }
-  }
-  if (!/\/$/.test(url)) url += '/';
-  props_().setProperty('STORE_GITHUB_REPO', repo);
-  props_().setProperty('STORE_GITHUB_TOKEN', token);
-  props_().setProperty('STORE_URL', url);
-  hubSiteLink_(STORE.SITE, url);
-  log_(STORE.BOT, 'info', 'Store website connected: ' + url);
-  return { ok: true, url: url, message: 'Connected. Your store will live at ' + url + note };
-}
-
-/* ───────────────────────── start, go live, status ───────────────────────── */
-
-function storeStart() { alert_(storeStart_().message); }
-
-function storeStart_() {
-  storeSetup_();
-  if (storeMode_() === 'live') return { ok: false, message: 'The store is live already. To test again, use Store bot > Back to test mode.' };
-  var miss = storeMissing_('test');
-  if (miss.length) return { ok: false, message: 'First connect ' + miss.join(', ') + '. Each one is in the Store bot menu.' };
-  if (!storeEmail_()) setControl_('Store email', ownerEmail_());
-  props_().setProperty('STORE_MODE', 'test');
-  installStoreTick_();
-  hubCheckIn_(STORE.SITE, 'testing');
-  hubSiteLink_(STORE.SITE, props_().getProperty('STORE_URL') || '');
-  log_(STORE.BOT, 'good', 'The store bot started in test mode. It looks for products now, then checks for orders every ' + STORE.TICK_MINUTES + ' minutes.');
-  var sc = storeScoutLocked_({ deadline: Date.now() + 240000, publish: true });
-  var url = props_().getProperty('STORE_URL') || '';
-  return { ok: true, scout: sc, message: 'The store bot is running in test mode.\n\n' + sc.summary +
-    '\n\nYour store: ' + url + (sc.publish && !sc.publish.ok ? '\n(The page did not update: ' + sc.publish.message + ')' : '') +
-    '\n\nTry a purchase with the test card 4242 4242 4242 4242, any future date and any 3 digits. In test mode, customer emails go to ' + ownerEmail_() + '.' +
-    '\n\nCustomers will see ' + storeEmail_() + ' as your contact. To change it, edit Store email in the Controls tab.' };
-}
-
-function storeMissing_(mode) {
-  var p = props_(), out = [];
-  if (!stripeKey_(mode)) out.push(mode === 'live' ? 'Stripe with a live key (rk_live_)' : 'Stripe with a test key (rk_test_)');
-  if (!p.getProperty('STORE_CJ_KEY')) out.push('CJdropshipping');
-  if (!p.getProperty('STORE_GITHUB_TOKEN') || !p.getProperty('STORE_GITHUB_REPO')) out.push('the store website');
-  return out;
-}
-
-function storeGoLive() {
-  var ui = SpreadsheetApp.getUi();
-  var check = storeGoLiveCheck_();
-  if (!check.ok) { ui.alert(check.message); return; }
-  var r = ui.prompt('Go live', check.message + '\n\nType go live to start taking real orders.', ui.ButtonSet.OK_CANCEL);
-  if (r.getSelectedButton() !== ui.Button.OK || String(r.getResponseText() || '').trim().toLowerCase() !== 'go live') {
-    ui.alert('Nothing changed. The store stays in test mode.');
-    return;
-  }
-  ui.alert(storeGoLive_().message);
-}
-
-function storeGoLiveCheck_() {
-  if (storeMode_() === 'live') return { ok: false, message: 'The store is live already.' };
-  var miss = storeMissing_('live');
-  if (!storeEmail_()) miss.push('a Store email in the Controls tab');
-  if (!storeCatalog_().some(function (r) { return r.status === 'listed'; })) miss.push('products (Store bot > Find products now)');
-  if (miss.length) return { ok: false, message: 'Before going live, add: ' + miss.join(', ') + '.' };
-  var bal = cjBalance_(), cfg = storeCfg_(), cap = hubSpendCap_();
-  var lines = [
-    'Real customers will pay real money. For each paid order, the bot buys the item from CJ with your CJ balance' + (bal.ok ? ' (now ' + money_(bal.amount) + ')' : '') + '.',
-    'Shield limits: ' + (cap > 0 ? money_(cap) + ' a day to suppliers, ' : '') + money_(cfg.maxPerOrder) + ' per order, and never an order that would lose money.',
-    'Test orders will be cleared from the dashboard.'
-  ];
-  if (bal.ok && bal.amount < 20) lines.push('Your CJ balance is low. Orders wait until you add money to CJ.');
-  return { ok: true, message: lines.join('\n') };
-}
-
-function storeGoLive_() {
-  var check = storeGoLiveCheck_();
-  if (!check.ok) return check;
-  var lock = LockService.getScriptLock();
-  lock.waitLock(30000);
-  try {
-    props_().setProperty('STORE_MODE', 'live');
-    var st = storeState_();
-    st.closed = false; st.everLive = true; st.lastPoll_live = now_().toISOString();
-    saveStoreState_(st);
-    hubRemoveTest_();
-    storeRemoveTestOrders_();
-    var listed = storeListReady_('live', Date.now() + 200000);
-    var pub = storePublish_();
-    hubCheckIn_(STORE.SITE, 'live');
-    var total = storeCatalog_().filter(function (r) { return r.status === 'listed'; }).length;
-    var live = storeCatalog_().filter(function (r) { return r.status === 'listed' && r.mode === 'live'; }).length;
-    log_(STORE.BOT, 'good', 'The store is live. ' + live + ' of ' + total + ' listings take real payments now.' +
-      (listed.message ? ' The rest are waiting: ' + listed.message : ''));
-    return { ok: true, message: 'You are live. ' + live + ' of ' + total + ' listings take real payments.' +
-      (listed.message ? '\n\nSome listings are not live yet: ' + listed.message : '') +
-      (pub.ok ? '' : '\n\nThe store page did not update: ' + pub.message) +
-      '\n\nEach paid order is bought from CJ within your Shield limits, and every step shows on the dashboard and in Discord.' };
-  } finally {
-    lock.releaseLock();
-  }
-}
-
-function storeBackToTest() {
-  var ui = SpreadsheetApp.getUi();
-  if (storeMode_() !== 'live') { ui.alert('The store is in test mode already.'); return; }
-  var a = ui.alert('Back to test mode', 'The store stops taking real payments and goes back to Stripe test cards. ' +
-    'Real orders that are already paid still go through to CJ.', ui.ButtonSet.OK_CANCEL);
-  if (a !== ui.Button.OK) return;
-  ui.alert(storeBackToTest_().message);
-}
-
-function storeBackToTest_() {
-  if (!stripeKey_('test')) return { ok: false, message: 'Connect a Stripe test key (rk_test_) first.' };
-  var lock = LockService.getScriptLock();
-  lock.waitLock(30000);
-  try {
-    storeCatalog_().forEach(function (r) {
-      if (r.status === 'listed' && r.mode === 'live' && r.link) stripe_('post', '/payment_links/' + encodeURIComponent(r.link), { active: false }, { mode: 'live' });
+  function el(tag, props, kids) {
+    var n = document.createElement(tag);
+    Object.keys(props || {}).forEach(function (k) {
+      if (k === 'text') n.textContent = props[k];
+      else if (k === 'cls') n.className = props[k];
+      else n.setAttribute(k, props[k]);
     });
-    props_().setProperty('STORE_MODE', 'test');
-    var st = storeState_();
-    st.closed = false; st.lastPoll_test = now_().toISOString();
-    saveStoreState_(st);
-    storeListReady_('test', Date.now() + 200000);
-    var pub = storePublish_();
-    hubCheckIn_(STORE.SITE, 'testing');
-    log_(STORE.BOT, 'warn', 'The store is back in test mode. Real checkout links are off. Paid real orders still go through to CJ.');
-    return { ok: true, message: 'Back in test mode. Checkout links now use Stripe test cards.' + (pub.ok ? '' : '\n\nThe store page did not update: ' + pub.message) };
-  } finally {
-    lock.releaseLock();
+    (kids || []).forEach(function (c) { n.appendChild(typeof c === 'string' ? document.createTextNode(c) : c); });
+    return n;
   }
-}
-
-function storeFindProducts() {
-  var sc = storeScoutLocked_({ deadline: Date.now() + 270000, force: true, publish: true });
-  alert_(sc.summary + (sc.publish && !sc.publish.ok ? '\n\nThe store page did not update: ' + sc.publish.message : ''));
-}
-
-function storePublishNow() {
-  var r = storePublish_();
-  alert_(r.ok ? 'The store page is up to date: ' + (props_().getProperty('STORE_URL') || '') : r.message);
-}
-
-function storeStatus() { alert_(storeStatusText_()); }
-
-function storeStatusText_() {
-  var p = props_(), mode = storeMode_(), st = storeState_(), tz = tz_(controls_());
-  var cat = storeCatalog_(), listed = cat.filter(function (r) { return r.status === 'listed' && r.mode === mode; });
-  var products = {}; listed.forEach(function (r) { products[r.product] = 1; });
-  var open = storeOrders_().filter(function (o) { return ['paid', 'held', 'created', 'ordered', 'shipped', 'problem'].indexOf(o.status) >= 0; });
-  var bal = p.getProperty('STORE_CJ_KEY') ? cjBalance_() : null;
-  var started = ScriptApp.getProjectTriggers().some(function (t) { return t.getHandlerFunction() === 'storeTick'; });
-  return [
-    'Mode: ' + (mode === 'live' ? 'live, taking real payments' : 'test, Stripe test cards and no real money') + (started ? '' : ' (not started yet)'),
-    'Stripe: ' + (stripeKey_('test') ? 'test key connected' : 'no test key') + ', ' + (stripeKey_('live') ? 'live key connected' : 'no live key'),
-    'CJdropshipping: ' + (bal ? (bal.ok ? 'connected, balance ' + money_(bal.amount) : 'connected, but ' + bal.message) : 'not connected'),
-    'Store page: ' + (p.getProperty('STORE_URL') || 'not connected'),
-    'Products on the store: ' + Object.keys(products).length + (st.niche && st.niche.name ? ' (' + st.niche.name + ')' : ''),
-    'Open orders: ' + open.length + (open.some(function (o) { return o.status === 'problem'; }) ? ', some need you' : ''),
-    'Store: ' + (st.closed ? 'closed while the bots are paused' : 'open'),
-    'Last product search: ' + (st.lastScan ? fmt_(new Date(st.lastScan), tz, 'MMM d, h:mm a') : 'not yet')
-  ].join('\n');
-}
-
-/* ───────────────────────── the 10-minute check ───────────────────────── */
-
-function storeTick() {
-  var t0 = Date.now();
-  if (!stripeKey_(storeMode_())) return;
-  var lock = LockService.getScriptLock();
-  if (!lock.tryLock(20000)) return;   // the hub or a menu action is busy; try again next time
-  var st = storeState_(), on = false, mode = storeMode_();
-  try {
-    hubCheckIn_(STORE.SITE);
-    on = hubBotsOn_(STORE.SITE);
-    storeStep_('opening or closing the store', function () { storeOpenClose_(on, mode, st); });
-    storeModes_(st).forEach(function (m) { storeStep_('new orders', function () { storeSales_(m, st); }); });
-    if (on) storeStep_('ordering from the supplier', function () { storeFulfill_(t0); });
-    storeStep_('tracking', function () { storeTrack_(st, t0); });
-    storeStep_('order emails', function () { storeRetryConfirm_(); });
-    storeStep_('delivery promises', function () { storeDelays_(); });
-    if (storeDue_(st.lastMoney, 3600e3)) {
-      storeStep_('refunds and payouts', function () { storeModes_(st).forEach(function (m) { storeMoney_(m, st); }); });
-      st.lastMoney = now_().toISOString();
-    }
-  } finally {
-    saveTickState_(st);
-    lock.releaseLock();
+  var safeImg = function (u) { return /^https:\/\/[^\s"'<>\\]+$/i.test(String(u || '')) ? String(u) : ''; };
+  var safeBuy = function (u) { return /^https:\/\/(buy|checkout)\.stripe\.com\/[^\s"'<>\\]+$/i.test(String(u || '')) ? String(u) : ''; };
+  var money = function (n) { return '$' + Number(n || 0).toFixed(2); };
+  function addBusinessDays(n) {
+    var d = new Date(), added = 0;
+    while (added < n) { d.setDate(d.getDate() + 1); if (d.getDay() !== 0 && d.getDay() !== 6) added++; }
+    return d;
   }
-  if (on && Date.now() - t0 < 60000 && storeScoutDue_(storeState_())) {
-    storeStep_('finding products', function () { storeScoutLocked_({ deadline: t0 + STORE.RUN_MS }); });
-  }
-}
+  var dayText = function (d) { return d.toLocaleDateString('en-US', { weekday: 'short', month: 'short', day: 'numeric' }); };
+  function img(src, alt) { var i = el('img', { alt: alt || '', loading: 'lazy', decoding: 'async', referrerpolicy: 'no-referrer' }); if (src) i.src = src; return i; }
 
-// The current mode, plus live while live orders may still be finishing after going back to test.
-function storeModes_(st) {
-  var cur = storeMode_(), out = [cur];
-  if (cur === 'test' && st.everLive && stripeKey_('live')) out.push('live');
-  return out;
-}
-
-function storeStep_(where, fn) {
-  try { fn(); } catch (e) { storeError_(where, e); }
-}
-
-function storeError_(where, e) {
-  var msg = String(e && e.message || e);
-  if (storeFlag_('err:' + where + ':' + msg.slice(0, 60), 6)) log_(STORE.BOT, 'alert', 'The store bot hit a problem with ' + where + ': ' + msg);
-}
-
-/* ───────────────────────── opening and closing ───────────────────────── */
-
-// When the bots are paused, nobody should be able to buy: checkout links go off and the page says closed.
-function storeOpenClose_(on, mode, st) {
-  var close = !on;
-  if (!!st.closed === close) return;
-  var failed = 0;
-  storeCatalog_().forEach(function (r) {
-    if (r.status !== 'listed' || r.mode !== mode || !r.link) return;
-    var res = stripe_('post', '/payment_links/' + encodeURIComponent(r.link), { active: !close }, { mode: mode });
-    if (!res.ok) failed++;
-  });
-  if (failed) throw new Error('Stripe would not ' + (close ? 'turn off ' : 'turn on ') + plural_(failed, 'checkout link') + '. The bot tries again in ' + STORE.TICK_MINUTES + ' minutes.');
-  st.closed = close;
-  saveTickState_(st);
-  storePublish_();
-  log_(STORE.BOT, close ? 'warn' : 'good', close
-    ? 'The store is closed while the bots are paused. Checkout links are off, so nobody can buy. Paid orders wait until you switch the bots back on.'
-    : 'The store is open again and its checkout links work.');
-}
-
-/* ───────────────────────── new orders ───────────────────────── */
-
-function storeSales_(mode, st) {
-  var nowS = Math.floor(now_().getTime() / 1000), key = 'lastPoll_' + mode;
-  var last = st[key] ? Math.floor(Date.parse(st[key]) / 1000) : nowS;
-  // Checkout pages stay open up to 24 hours, so always look back a little further than that.
-  var since = Math.max(nowS - 30 * 86400, Math.min(last, nowS) - 26 * 3600);
-  var known = {};
-  storeOrders_().forEach(function (o) { known[o.session] = true; });
-  var found = stripeAll_('/checkout/sessions', { status: 'complete', created: { gte: since } }, mode, 5);
-  st[key] = now_().toISOString();
-  found.filter(function (s) {
-    return !known[s.id] && s.metadata && s.metadata.oc === '1' && s.payment_status === 'paid' && !!s.livemode === (mode === 'live');
-  }).sort(function (a, b) { return a.created - b.created; }).forEach(function (s) {
-    storeStep_('new order ' + s.id.slice(-8), function () { storeNewOrder_(s.id, mode); });
-  });
-}
-
-function storeNewOrder_(id, mode) {
-  var res = stripe_('get', '/checkout/sessions/' + encodeURIComponent(id), { expand: ['line_items', 'payment_intent.latest_charge.balance_transaction'] }, { mode: mode });
-  if (!res.ok) throw new Error('Stripe would not show the payment: ' + res.message);
-  var s = res.data, md = s.metadata || {};
-  var row = storeCatalogMap_()[str_(md.listing)] || null;
-  var li = s.line_items && s.line_items.data && s.line_items.data[0];
-  var qty = Math.max(1, Number(li && li.quantity) || 1);
-  var pi = obj_(s.payment_intent), ch = pi ? obj_(pi.latest_charge) : null, bt = ch ? obj_(ch.balance_transaction) : null;
-  var placed = new Date(((ch && ch.created) || s.created) * 1000);
-  var name = row ? row.title + (row.variant ? ' – ' + row.variant : '') : str_(li && li.description) || 'Item';
-  var item = name + (qty > 1 ? ' ×' + qty : '');
-  var days = row ? parseRange_(row.days, [5, 10]) : [5, 10], tz = tz_(controls_());
-  var o = {
-    order: storeNextOrderNo_(mode), session: s.id, mode: mode, placed: placed, status: row ? 'paid' : 'problem', listing: str_(md.listing),
-    item: item, qty: qty, paid: round2_((s.amount_total || 0) / 100), fee: bt ? round2_(bt.fee / 100) : null,
-    payment: pi ? str_(pi.id) : str_(s.payment_intent),
-    shipBy: addBusinessDays_(placed, (row && row.from === 'CN' ? 5 : 3) + 1, tz), promisedBy: addBusinessDays_(placed, days[1] + 2, tz),
-    cjOrder: '', cjShipment: '', supplierCost: null, supplierShip: null, tracking: '', trackingLink: '', emails: '',
-    note: row ? '' : 'Its product is not in the Store catalog tab, so the bot cannot buy it. Buy it in CJ yourself, or refund it in Stripe.'
-  };
-  storeAppendOrder_(o);
-  var src = mode === 'test' ? OC.TEST : STORE.BOT;
-  hubOrder_({ site: STORE.SITE, order: o.order, status: STORE_TO_HUB[o.status], placed: placed, promisedBy: o.promisedBy, item: item,
-    revenue: o.paid, note: o.status === 'problem' ? o.note : '', source: src });
-  hubMoney_({ site: STORE.SITE, type: 'sale', amount: o.paid, order: o.order, note: item, id: 'stripe:' + s.id, source: src, time: placed });
-  if (bt) hubMoney_({ site: STORE.SITE, type: 'payment_fee', amount: bt.fee / 100, order: o.order, note: 'Stripe card fee', id: 'stripe-fee:' + bt.id, source: src, time: placed });
-  if (o.status === 'problem') log_(STORE.BOT, 'alert', 'New order ' + o.order + ' (' + money_(o.paid) + ') needs you: ' + o.note);
-  if (storeMailConfirm_(o, row, s)) { o.emails = addFlag_(o.emails, 'confirm'); storeSaveOrder_(o); }
-}
-
-function storeNextOrderNo_(mode) {
-  var prefix = mode === 'live' ? 'OC-' : 'T-', max = 1000;
-  storeOrders_().forEach(function (o) {
-    if (o.order.indexOf(prefix) !== 0) return;
-    var n = Number(o.order.slice(prefix.length));
-    if (n > max) max = n;
-  });
-  return prefix + (max + 1);
-}
-
-/* ───────────────────────── buying from the supplier ───────────────────────── */
-
-function storeFulfill_(t0) {
-  var cfg = storeCfg_(), cat = storeCatalogMap_();
-  var list = storeOrders_().filter(function (o) {
-    if (o.status === 'paid' || o.status === 'created') return true;
-    return o.status === 'held' && (!o.updated || now_().getTime() - o.updated.getTime() >= 3600e3);
-  }).sort(function (a, b) { return (a.placed || 0) - (b.placed || 0); });
-  for (var i = 0; i < list.length && i < 6 && Date.now() - t0 < 150000; i++) {
-    var o = list[i];
-    storeStep_('buying ' + o.order + ' from the supplier', function () { storeFulfillOne_(o, cfg, cat[o.listing] || null); });
-  }
-}
-
-function storeFulfillOne_(o, cfg, row) {
-  var who = 'Order ' + o.order;
-  if (!row) {
-    return storeUpdate_(o, { status: 'problem', note: 'Its product is not in the Store catalog tab, so the bot cannot buy it. Buy it in CJ yourself, or refund it in Stripe.' },
-      'alert', who + ' needs you: its product is missing from the Store catalog tab.');
-  }
-  var expected = round2_((row.cost + row.shipping) * o.qty);
-
-  // Shield, before anything is created
-  if (expected > cfg.maxPerOrder && !o.cjOrder) {
-    return storeUpdate_(o, { status: 'problem', note: 'The supplier cost would be about ' + money_(expected) + ', over your ' + money_(cfg.maxPerOrder) +
-      ' per-order limit. Buy it in CJ yourself, raise Store max per order, or refund it in Stripe.' }, 'alert',
-      'Shield stopped ' + who + ': the supplier cost would be about ' + money_(expected) + ', over your ' + money_(cfg.maxPerOrder) + ' per-order limit.');
-  }
-  var cap = hubSpendCap_();
-  if (cap > 0 && hubSupplierSpendToday_() + expected > cap) {
-    return storeHold_(o, 'shield-cap', 'Today’s supplier limit is used up (' + money_(hubSupplierSpendToday_()) + ' of ' + money_(cap) +
-      '). The bot buys it after midnight, or raise Supplier spend per day in Controls.');
+  var firstView = true;
+  function show(id) {
+    ['home', 'product', 'page'].forEach(function (s) { $(s).hidden = s !== id; });
+    window.scrollTo(0, 0);
+    if (!firstView) $('main').focus({ preventScroll: true });   // screen readers start at the new content
+    firstView = false;
   }
 
-  // Stripe: still paid, not disputed, and a US address to ship to
-  var s = stripe_('get', '/checkout/sessions/' + encodeURIComponent(o.session), { expand: ['payment_intent.latest_charge'] }, { mode: o.mode });
-  if (!s.ok) throw new Error('Stripe would not show the payment: ' + s.message);
-  var pi = obj_(s.data.payment_intent), ch = pi ? obj_(pi.latest_charge) : null;
-  if (ch && (ch.refunded || ch.amount_refunded > 0)) {
-    if (o.cjOrder && o.mode === 'live') cj_('delete', '/shopping/order/deleteOrder?' + query_({ orderId: o.cjOrder }));
-    return storeUpdate_(o, { status: 'cancelled', note: 'Refunded in Stripe before it was bought, so the bot did not buy it.' }, 'info',
-      who + ' was refunded before it was bought, so the bot did not buy it.');
-  }
-  if (ch && ch.disputed) {
-    return storeUpdate_(o, { status: 'problem', note: 'The customer disputed the payment. Answer the dispute in Stripe before buying anything.' }, 'alert',
-      who + ' was disputed by the customer before it was bought. The bot did not buy it. Answer the dispute in Stripe.');
-  }
-  var ship = shippingOf_(s.data);
-  if (!ship) return storeUpdate_(o, { status: 'problem', note: 'Stripe has no US shipping address for this payment. Refund it in Stripe.' }, 'alert', who + ' has no US shipping address, so the bot cannot ship it. Refund it in Stripe.');
-
-  if (o.mode !== 'live') return storePretendBuy_(o, row, expected);
-
-  // Live: check the CJ balance, create the order unpaid, check the real price, then pay
-  var bal = cjBalance_();
-  if (!bal.ok) return storeHold_(o, 'cj-down', 'CJ did not answer (' + bal.message + '). The bot tries again every hour.');
-  storeRecordBalance_('supplier', bal.amount, 'CJ balance reading', STORE.BOT);
-  if (!o.cjOrder && bal.amount < expected) {
-    return storeHold_(o, 'cj-low', 'Your CJ balance is ' + money_(bal.amount) + ', short of about ' + money_(expected) + ' for this order. Add money to CJ. The bot tries again every hour.');
-  }
-  if (!o.cjOrder) {
-    var cr = cj_('post', '/shopping/order/createOrderV2', cjOrderBody_(o, row, ship, s.data));
-    if (!cr.ok) {
-      if (cr.retry) return storeHold_(o, 'cj-busy', cr.message + ' The bot tries again every hour.');
-      return storeUpdate_(o, { status: 'problem', note: 'CJ did not accept the order: ' + cr.message }, 'alert', who + ': CJ did not accept the order. ' + cr.message);
-    }
-    var d = cr.data || {};
-    if (!str_(d.orderId)) {
-      return storeUpdate_(o, { status: 'problem', note: 'CJ took the order but sent back no order number. Look for ' + o.order + ' in your CJ orders.' }, 'alert',
-        who + ': CJ took the order but sent back no order number. Look for it in your CJ orders before doing anything else.');
-    }
-    storeUpdate_(o, { status: 'created', cjOrder: str_(d.orderId), cjShipment: str_(d.shipmentOrderId),
-      supplierCost: num_(d.orderAmount, d.actualPayment), supplierShip: num_(d.postageAmount) });
-    var stops = (d.interceptOrderReasons || []).map(function (x) { return str_(x && (x.message || x.code)); }).filter(Boolean);
-    if (stops.length || d.logisticsMiss) {
-      var why = stops.length ? stops.join('; ') : 'CJ has no shipping method for this address';
-      return storeUpdate_(o, { status: 'problem', note: 'CJ stopped the order: ' + why + '. It is not paid. Fix it in CJ, or refund the customer in Stripe.' }, 'alert',
-        who + ': CJ stopped the order (' + why + '). Nothing was paid.');
-    }
-  }
-  var cost = o.supplierCost, post = o.supplierShip;
-  if (!(cost > 0)) {
-    var det = cj_('get', '/shopping/order/getOrderDetail?' + query_({ orderId: o.cjOrder }));
-    if (det.ok && det.data) {
-      cost = num_(det.data.orderAmount); post = num_(det.data.postageAmount);
-      storeUpdate_(o, { supplierCost: cost, supplierShip: post });
-    }
-  }
-  if (!(cost > 0)) return storeHold_(o, 'cj-amount', 'CJ has not said what the order costs yet. The bot checks again every hour.');
-  var fee = o.fee !== null ? o.fee : round2_(o.paid * STORE.FEE_RATE + STORE.FEE_FIXED);
-  var profit = round2_(o.paid - fee - cost);
-  if (cost > cfg.maxPerOrder) {
-    return storeUpdate_(o, { status: 'problem', note: 'CJ wants ' + money_(cost) + ', over your ' + money_(cfg.maxPerOrder) + ' per-order limit. The order waits in CJ, unpaid. Pay it there if that is fine, or refund the customer in Stripe.' },
-      'alert', 'Shield stopped ' + who + ': CJ wants ' + money_(cost) + ', over your per-order limit. Nothing was paid.');
-  }
-  if (profit < 0) {
-    return storeUpdate_(o, { status: 'problem', note: 'CJ wants ' + money_(cost) + ', so this order would lose ' + money_(-profit) + '. The order waits in CJ, unpaid. Pay it there to keep the customer happy anyway, or refund them in Stripe.' },
-      'alert', 'Shield stopped ' + who + ': CJ wants ' + money_(cost) + ', so it would lose ' + money_(-profit) + '. Nothing was paid.');
-  }
-  if (cap > 0 && hubSupplierSpendToday_() + cost > cap) {
-    return storeHold_(o, 'shield-cap', 'Today’s supplier limit is used up (' + money_(hubSupplierSpendToday_()) + ' of ' + money_(cap) + '). The bot buys it after midnight, or raise Supplier spend per day in Controls.');
-  }
-  if (bal.amount < cost) return storeHold_(o, 'cj-low', 'Your CJ balance is ' + money_(bal.amount) + ', short of ' + money_(cost) + ' for this order. Add money to CJ. The bot tries again every hour.');
-
-  var pay = o.cjShipment ? cj_('post', '/shopping/pay/payBalanceV2', { shipmentOrderId: o.cjShipment })
-                         : cj_('post', '/shopping/pay/payBalance', { orderId: o.cjOrder });
-  if (!pay.ok) {
-    if (pay.retry || /balance|insufficient|not enough/i.test(pay.message)) return storeHold_(o, 'cj-pay', 'CJ did not take the payment yet: ' + pay.message + ' The bot tries again every hour.');
-    return storeUpdate_(o, { status: 'problem', note: 'CJ did not take the payment: ' + pay.message + '. The order waits in CJ, unpaid.' }, 'alert', who + ': CJ did not take the payment. ' + pay.message);
-  }
-  storeBought_(o, cost, post, false);
-}
-
-// Test mode: everything a live order does, except creating and paying a real CJ order.
-function storePretendBuy_(o, row, expected) {
-  if (props_().getProperty('STORE_CJ_KEY')) {
-    var bal = cjBalance_();
-    if (bal.ok) {
-      storeRecordBalance_('supplier', bal.amount, 'CJ balance reading', STORE.BOT);
-      if (bal.amount < expected && storeFlag_('test-cj-low', 24)) {
-        log_('Shield', 'info', 'Test mode note: your CJ balance (' + money_(bal.amount) + ') would not cover ' + o.order + ' (' + money_(expected) +
-          ') in live mode. Live orders wait until the balance covers them.');
-      }
-    }
-  }
-  o.cjOrder = 'TEST-' + o.order;
-  storeBought_(o, expected, round2_(row.shipping * o.qty), true);
-}
-
-function storeBought_(o, cost, post, test) {
-  var src = test ? OC.TEST : STORE.BOT, ship = post !== null && post >= 0 && post <= cost ? round2_(post) : 0;
-  var ref = test ? 'test-' + o.order : o.cjOrder;
-  hubMoney_({ site: STORE.SITE, type: 'product_cost', amount: round2_(cost - ship), order: o.order, note: 'Paid CJ for the item', id: 'cj-item:' + ref, source: src });
-  if (ship > 0) hubMoney_({ site: STORE.SITE, type: 'shipping_cost', amount: ship, order: o.order, note: 'CJ shipping', id: 'cj-ship:' + ref, source: src });
-  var fee = o.fee !== null ? o.fee : round2_(o.paid * STORE.FEE_RATE + STORE.FEE_FIXED);
-  storeUpdate_(o, { status: 'ordered', cjOrder: o.cjOrder, supplierCost: round2_(cost), supplierShip: ship, note: '' }, 'info',
-    (test ? 'Test order ' + o.order + ' was bought from CJ in pretend mode, for ' : 'Bought ' + o.order + ' from CJ for ') + money_(cost) +
-    '. Profit on it: about ' + money_(o.paid - fee - cost) + '.');
-}
-
-// A held order is retried every hour. Each reason is announced once a day, not every hour.
-function storeHold_(o, kind, note) {
-  storeUpdate_(o, { status: 'held', note: note });
-  if (storeFlag_('hold:' + o.order + ':' + kind, 24)) log_('Shield', kind === 'cj-low' ? 'alert' : 'warn', 'Order ' + o.order + ' is waiting. ' + note);
-}
-
-function cjOrderBody_(o, row, ship, s) {
-  var a = ship.address || {};
-  var phone = str_((s.customer_details && s.customer_details.phone) || ship.phone || '').replace(/[^\d+]/g, '').slice(0, 20);
-  var body = {
-    orderNumber: o.order + '-' + o.session.slice(-6),
-    shippingCountryCode: 'US', shippingCountry: 'United States',
-    shippingProvince: US_STATES[str_(a.state).toUpperCase()] || str_(a.state),
-    shippingCity: str_(a.city).slice(0, 50), shippingZip: str_(a.postal_code).slice(0, 20),
-    shippingAddress: str_(a.line1).slice(0, 500), shippingCustomerName: str_(ship.name).slice(0, 50),
-    fromCountryCode: row.from || 'US', logisticName: row.carrier, payType: 3,
-    products: [{ vid: row.listing, quantity: o.qty }]
-  };
-  if (a.line2) body.shippingAddress2 = str_(a.line2).slice(0, 500);
-  if (phone) body.shippingPhone = phone;
-  return body;
-}
-
-function shippingOf_(s) {
-  var d = (s.collected_information && s.collected_information.shipping_details) || s.shipping_details || null;
-  if (!d || !d.address || str_(d.address.country).toUpperCase() !== 'US' || !d.address.line1) return null;
-  return d;
-}
-
-/* ───────────────────────── tracking and delivery promises ───────────────────────── */
-
-function storeTrack_(st, t0) {
-  var liveDue = storeDue_(st.lastTrack, 2 * 3600e3);
-  var list = storeOrders_().filter(function (o) {
-    return (o.status === 'ordered' || o.status === 'shipped' || (o.status === 'delivered' && o.tracking && o.emails.indexOf('shipped') < 0)) &&
-      (o.mode === 'test' || liveDue);
-  });
-  for (var i = 0; i < list.length && Date.now() - t0 < 200000; i++) {
-    var o = list[i];
-    storeStep_('tracking ' + o.order, function () {
-      if (o.status !== 'delivered') { if (o.mode === 'test') storeTrackTest_(o); else storeTrackLive_(o); }
-      if ((o.status === 'shipped' || o.status === 'delivered') && o.tracking && o.emails.indexOf('shipped') < 0) {
-        var s = storeSession_(o);
-        if (s && storeMailShipped_(o, s)) { o.emails = addFlag_(o.emails, 'shipped'); storeSaveOrder_(o); }
-      }
+  /* ── the shop ── */
+  function renderHome() {
+    var s = data.store, list = data.products || [];
+    if (s.niche) $('headline').textContent = s.niche;
+    var lo = Infinity, hi = 0;
+    list.forEach(function (p) { if (p.days) { lo = Math.min(lo, p.days[0]); hi = Math.max(hi, p.days[1]); } });
+    $('promise').textContent = 'Free shipping' + (s.usOnly ? ' from US warehouses' : '') + (hi ? ', delivered in about ' + lo + '–' + hi + ' business days' : '') +
+      ', and ' + (s.returnsDays || 30) + '-day returns.';
+    var grid = $('grid');
+    grid.textContent = '';
+    $('state').textContent = !s.open ? 'The shop is closed for a short while. Please check back soon.' : list.length ? '' : 'New products are on their way. Please check back soon.';
+    list.forEach(function (p) {
+      var a = el('a', { href: '#/p/' + encodeURIComponent(p.id) }, [
+        el('span', { cls: 'ph' }, [img(safeImg((p.images || [])[0]), '')]),
+        el('span', { cls: 'nm', text: p.title }),
+        el('span', { cls: 'pr' }, [el('b', { text: money(p.price) }), '  Free shipping'])
+      ]);
+      grid.appendChild(el('li', { cls: 'tile' }, [a]));
     });
+    document.title = s.name;
   }
-  if (liveDue) st.lastTrack = now_().toISOString();
-}
 
-// Test orders move along on their own: shipped about 10 minutes after buying, delivered 10 minutes later.
-function storeTrackTest_(o) {
-  if (o.updated && now_().getTime() - o.updated.getTime() < 9 * 60000) return;
-  if (o.status === 'ordered') {
-    var tn = 'TEST' + String(now_().getTime()).slice(-9);
-    storeUpdate_(o, { status: 'shipped', tracking: tn, trackingLink: 'https://t.17track.net/en#nums=' + tn }, 'info', o.order + ' shipped (test). Tracking ' + tn + '.');
-  } else if (o.status === 'shipped') {
-    storeUpdate_(o, { status: 'delivered' }, 'info', o.order + ' was delivered (test).');
-  }
-}
-
-function storeTrackLive_(o) {
-  if (!o.cjOrder) return;
-  var r = cj_('get', '/shopping/order/getOrderDetail?' + query_({ orderId: o.cjOrder }));
-  if (!r.ok) { if (!r.retry) throw new Error('CJ would not show order ' + o.cjOrder + ': ' + r.message); return; }
-  var d = r.data || {}, status = str_(d.orderStatus).toUpperCase(), tn = str_(d.trackNumber).trim();
-  if (status === 'CANCELLED') {
-    return storeUpdate_(o, { status: 'problem', note: 'CJ cancelled this order. Refund the customer in Stripe, or buy it again in CJ.' }, 'alert',
-      'CJ cancelled order ' + o.order + '. Refund the customer in Stripe, or buy it again in CJ.');
-  }
-  if (tn && o.status === 'ordered') {
-    storeUpdate_(o, { status: 'shipped', tracking: tn, trackingLink: httpsUrl_(d.trackingUrl) || 'https://t.17track.net/en#nums=' + encodeURIComponent(tn) },
-      'info', o.order + ' shipped. Tracking ' + tn + '.');
-  }
-  if (status === 'DELIVERED' && o.status === 'shipped') storeUpdate_(o, { status: 'delivered' }, 'info', o.order + ' was delivered.');
-}
-
-// Not shipped by the promised day: one delay notice with a new date and the choice to cancel; if it slips again, it is yours.
-function storeDelays_() {
-  var now = now_(), tz = tz_(controls_());
-  storeOrders_().forEach(function (o) {
-    if (['paid', 'held', 'created', 'ordered'].indexOf(o.status) < 0 || !o.shipBy || now < o.shipBy) return;
-    storeStep_('the delay notice for ' + o.order, function () {
-      if (o.emails.indexOf('delay1') < 0) {
-        var newBy = addBusinessDays_(o.promisedBy && o.promisedBy > now ? o.promisedBy : now, 5, tz);
-        var s = storeSession_(o);
-        if (!s || !storeMailDelay_(o, s, newBy)) return;   // email quota used up: try again next time
-        storeUpdate_(o, { shipBy: addBusinessDays_(now, 5, tz), promisedBy: newBy, emails: addFlag_(o.emails, 'delay1') }, 'warn',
-          o.order + ' has not shipped on time. The customer got a delay notice with a new date (' + fmt_(newBy, tz, 'MMM d') +
-          ') and the choice to cancel. If they write back to cancel, refund them in Stripe.');
-      } else if (o.emails.indexOf('delay2') < 0) {
-        storeUpdate_(o, { emails: addFlag_(o.emails, 'delay2') }, 'alert', o.order + ' still has not shipped, even after the delay notice. ' +
-          'Write to the customer and offer a refund in Stripe, or ask whether they will wait longer.');
-      }
+  function renderProduct(id) {
+    var p = (data.products || []).filter(function (x) { return x.id === id; })[0];
+    if (!p) { location.hash = '#/'; return; }
+    current = p; chosen = 0;
+    $('pvTitle').textContent = p.title;
+    $('pvPrice').textContent = money(p.price);
+    document.title = p.title + ' | ' + data.store.name;
+    var pics = (p.images || []).map(safeImg).filter(Boolean);
+    p.variants.forEach(function (v) { var u = safeImg(v.image); if (u && pics.indexOf(u) < 0) pics.push(u); });
+    var thumbs = $('pvThumbs');
+    thumbs.textContent = '';
+    pics.slice(0, 8).forEach(function (u, i) {
+      var b = el('button', { type: 'button', 'aria-label': 'Photo ' + (i + 1), 'aria-pressed': String(i === 0) }, [img(u, '')]);
+      b.addEventListener('click', function () { setPhoto(u); });
+      thumbs.appendChild(b);
     });
-  });
-}
-
-// A confirmation that could not go out (daily email limit, a hiccup) is tried again for three days.
-function storeRetryConfirm_() {
-  var cat = null, now = now_().getTime();
-  storeOrders_().forEach(function (o) {
-    if (o.emails.indexOf('confirm') >= 0 || ['cancelled', 'refunded'].indexOf(o.status) >= 0 || !o.placed || now - o.placed.getTime() > 3 * 86400e3) return;
-    cat = cat || storeCatalogMap_();
-    var s = storeSession_(o);
-    if (s && storeMailConfirm_(o, cat[o.listing] || null, s)) { o.emails = addFlag_(o.emails, 'confirm'); storeSaveOrder_(o); }
-  });
-}
-
-/* ───────────────────────── refunds, disputes, payouts, balances ───────────────────────── */
-
-function storeMoney_(mode, st) {
-  var nowS = Math.floor(now_().getTime() / 1000), key = 'lastMoney_' + mode;
-  var since = Math.max(nowS - 30 * 86400, (st[key] ? Math.floor(Date.parse(st[key]) / 1000) : nowS - 7 * 86400) - 2 * 86400);
-  var src = mode === 'test' ? OC.TEST : STORE.BOT, tz = tz_(controls_());
-  var orders = storeOrders_().filter(function (o) { return o.mode === mode; }), byPI = {};
-  orders.forEach(function (o) { if (o.payment) byPI[o.payment] = o; });
-
-  stripeAll_('/refunds', { created: { gte: since } }, mode, 3).forEach(function (r) {
-    var o = byPI[r.payment_intent];
-    if (!o || r.status !== 'succeeded') return;
-    var amt = round2_(r.amount / 100);
-    if (!hubMoney_({ site: STORE.SITE, type: 'refund', amount: amt, order: o.order, note: 'Refunded in Stripe', id: 'stripe-refund:' + r.id, source: src, time: new Date(r.created * 1000) })) return;
-    var full = amt >= o.paid - 0.01;
-    if (!full) { log_(STORE.BOT, 'info', 'Partial refund of ' + money_(amt) + ' on ' + o.order + '.'); return; }
-    if (['paid', 'held', 'created'].indexOf(o.status) >= 0) {
-      if (o.cjOrder && o.mode === 'live') cj_('delete', '/shopping/order/deleteOrder?' + query_({ orderId: o.cjOrder }));
-      storeUpdate_(o, { status: 'cancelled', note: 'Refunded before it was bought, so the bot will not buy it.' }, 'info', o.order + ' was refunded before it was bought, so the bot will not buy it.');
-    } else if (o.status === 'ordered') {
-      storeUpdate_(o, { status: 'refunded', note: 'Refunded after it was bought from CJ.' }, 'warn', o.order + ' was refunded after the bot bought it from CJ. If CJ has not shipped it yet, you can ask CJ to cancel it and return the money to your balance.');
-    } else if (o.status !== 'refunded' && o.status !== 'cancelled') {
-      storeUpdate_(o, { status: 'refunded' }, 'info', o.order + ' was refunded (' + money_(amt) + ').');
-    }
-  });
-
-  stripeAll_('/disputes', { created: { gte: since } }, mode, 3).forEach(function (d) {
-    var o = byPI[d.payment_intent];
-    if (!o) return;
-    if (!hubMoney_({ site: STORE.SITE, type: 'chargeback', amount: d.amount / 100, order: o.order, note: 'Card dispute (' + str_(d.reason || 'no reason given').replace(/_/g, ' ') + ')', id: 'stripe-dispute:' + d.id, source: src, time: new Date(d.created * 1000) })) return;
-    var fee = (d.balance_transactions || []).reduce(function (sum, b) { return sum + (Number(b && b.fee) || 0); }, 0);
-    if (fee > 0) hubMoney_({ site: STORE.SITE, type: 'payment_fee', amount: fee / 100, order: o.order, note: 'Stripe dispute fee', id: 'stripe-dispute-fee:' + d.id, source: src });
-    var due = d.evidence_details && d.evidence_details.due_by ? fmt_(new Date(d.evidence_details.due_by * 1000), tz, 'MMM d') : 'the date Stripe shows';
-    storeUpdate_(o, { status: 'problem', note: 'The customer disputed the payment. Answer it in Stripe by ' + due + '.' }, 'alert',
-      'A customer disputed ' + o.order + ' (' + money_(d.amount / 100) + '). Answer it in Stripe by ' + due + (o.tracking ? ' and include the tracking number ' + o.tracking : '') + '.');
-  });
-
-  stripeAll_('/payouts', { created: { gte: since }, status: 'paid' }, mode, 3).forEach(function (p) {
-    if (p.currency && p.currency !== 'usd') return;
-    hubCash_({ account: STORE.SITE, type: 'payout', amount: p.amount / 100, note: 'Stripe payout to your bank', id: 'stripe:' + p.id, source: src,
-      time: new Date((p.arrival_date || p.created) * 1000) });
-  });
-
-  // Card fees that Stripe had not settled when the order arrived
-  orders.filter(function (o) { return o.fee === null && o.payment; }).slice(0, 10).forEach(function (o) {
-    var r = stripe_('get', '/payment_intents/' + encodeURIComponent(o.payment), { expand: ['latest_charge.balance_transaction'] }, { mode: mode });
-    var ch = r.ok ? obj_(r.data.latest_charge) : null, bt = ch ? obj_(ch.balance_transaction) : null;
-    if (!bt) return;
-    hubMoney_({ site: STORE.SITE, type: 'payment_fee', amount: bt.fee / 100, order: o.order, note: 'Stripe card fee', id: 'stripe-fee:' + bt.id, source: src });
-    o.fee = round2_(bt.fee / 100);
-    storeSaveOrder_(o);
-  });
-
-  var b = stripe_('get', '/balance', null, { mode: mode });
-  if (b.ok) {
-    var usd = function (list) { return (list || []).reduce(function (sum, x) { return sum + (x.currency === 'usd' ? Number(x.amount) || 0 : 0); }, 0); };
-    storeRecordBalance_(STORE.SITE, (usd(b.data.available) + usd(b.data.pending)) / 100, 'Waiting at Stripe', src);
-  }
-  if (mode === storeMode_() && props_().getProperty('STORE_CJ_KEY')) {
-    var cb = cjBalance_();
-    if (cb.ok) storeRecordBalance_('supplier', cb.amount, 'CJ balance reading', STORE.BOT);
-  }
-  st[key] = now_().toISOString();
-}
-
-// A balance goes to the Cash tab when it changes, or once a day, so the tab stays short.
-function storeRecordBalance_(account, amount, note, src, force) {
-  var b = jsonProp_('STORE_BAL', {}), k = account + ':' + src, last = b[k], now = now_();
-  amount = round2_(amount);
-  if (!force && last && last.a === amount && now.getTime() - Date.parse(last.t) < 20 * 3600e3) return false;
-  hubCash_({ account: account, type: 'balance', amount: amount, note: note, source: src });
-  b[k] = { a: amount, t: now.toISOString() };
-  props_().setProperty('STORE_BAL', JSON.stringify(b));
-  return true;
-}
-
-/* ───────────────────────── Scout and Lab: finding products ───────────────────────── */
-
-function storeScoutDue_(st) {
-  if (storeDue_(st.lastRefresh, 7 * 86400e3) && st.lastScan) return true;
-  var cfg = storeCfg_();
-  return storeProductCount_(storeCatalog_()) < cfg.maxProducts && storeDue_(st.lastScan, 20 * 3600e3);
-}
-
-// Scout and the listing step never run twice at once.
-function storeScoutLocked_(opt) {
-  var lock = LockService.getDocumentLock();
-  if (!lock.tryLock(opt.force ? 30000 : 1000)) return { summary: 'Scout is already busy. Try again in a few minutes.', listed: 0 };
-  try { return storeScout_(opt); } finally { lock.releaseLock(); }
-}
-
-function storeScout_(opt) {
-  opt = opt || {};
-  var deadline = opt.deadline || Date.now() + STORE.RUN_MS, mode = storeMode_(), cfg = storeCfg_();
-  var out = { checked: 0, passed: 0, skipped: {}, listed: 0, retired: 0, niche: '', problem: '' };
-  var st = storeState_();
-  if (!props_().getProperty('STORE_CJ_KEY')) out.problem = 'CJdropshipping is not connected.';
-  else {
-    if (st.lastScan && storeDue_(st.lastRefresh, 7 * 86400e3)) {
-      out.retired = storeRefresh_(cfg, deadline);
-      st = storeState_(); st.lastRefresh = now_().toISOString(); saveStoreState_(st);
-    }
-    var want = cfg.maxProducts - storeProductCount_(storeCatalog_());
-    if (want > 0) {
-      var pick = storeNiche_(cfg, st, deadline);
-      if (!pick.ok) out.problem = pick.message;
-      else {
-        var niche = pick.niche;
-        out.niche = niche.name;
-        var scan = st.scan && st.scan.niche === niche.name ? st.scan : { niche: niche.name, page: 1, queue: [] };
-        scan.queue = scan.queue || []; scan.page = scan.page || 1;
-        if (!scan.queue.length) {
-          scan.queue = storeGather_(niche, cfg, storeCatalog_(), deadline, scan.page);
-          scan.page = scan.queue.length ? scan.page + 1 : 1;
-        }
-        while (want > 0 && scan.queue.length && Date.now() < deadline - 20000) {
-          var cand = scan.queue.shift();
-          var r = storeLab_(cand, cfg);
-          if (r.reason === 'busy') { scan.queue.unshift(cand); out.problem = r.detail || 'CJ was busy.'; break; }
-          out.checked++;
-          if (r.ok) { storeAddReady_(r, niche.name); want--; out.passed++; }
-          else { out.skipped[r.reason] = (out.skipped[r.reason] || 0) + 1; storeAddSkipped_(cand, r, niche.name, cfg); }
-        }
-        st = storeState_();
-        st.niche = niche; st.scan = { niche: niche.name, page: scan.page, queue: scan.queue.slice(0, STORE.CANDIDATES) };
-        saveStoreState_(st);
-      }
-    }
-    st = storeState_();
-    st.lastScan = now_().toISOString();
-    if (!st.lastRefresh) st.lastRefresh = st.lastScan;   // the weekly stock and price check starts a week after the first search
-    saveStoreState_(st);
-  }
-  var lr = storeListReady_(mode, deadline);
-  out.listed = lr.listed;
-  if (lr.message && !out.problem) out.problem = 'Stripe would not create checkout links: ' + lr.message;
-  if (out.listed || out.retired || opt.publish) out.publish = storePublish_();
-
-  var skippedText = Object.keys(out.skipped).map(function (k) { return out.skipped[k] + ' ' + k; }).join(', ');
-  if (out.checked) {
-    log_('Lab', out.passed ? 'good' : 'info', 'Checked ' + plural_(out.checked, 'product') + (out.niche ? ' for ' + out.niche : '') + ': ' + out.passed + ' passed' +
-      (skippedText ? ', skipped ' + skippedText : '') + '.');
-  }
-  if (out.listed) log_('Scout', 'good', 'Listed ' + plural_(out.listed, 'item') + ' on your store' + (mode === 'test' ? ' with test checkout links' : '') + '.');
-  if (out.problem && storeFlag_('scout:' + out.problem.slice(0, 50), 12)) log_('Scout', 'warn', out.problem);
-  var cat = storeCatalog_();
-  var shown = storeProductCount_(cat.filter(function (r) { return r.status === 'listed' && r.mode === mode; }));
-  out.summary = (out.niche ? 'Niche: ' + out.niche + '. ' : '') + 'Lab checked ' + plural_(out.checked, 'product') + ': ' + out.passed + ' passed' +
-    (skippedText ? ', skipped ' + skippedText : '') + '. The store shows ' + plural_(shown, 'product') + '.' + (out.problem ? '\n\n' + out.problem : '');
-  return out;
-}
-
-function storeNiche_(cfg, st, deadline) {
-  if (cfg.nicheWords.length) return { ok: true, niche: { name: titleCase_(cfg.nicheWords[0]), words: cfg.nicheWords, custom: true } };
-  if (st.niche && st.niche.name && !st.niche.custom) return { ok: true, niche: st.niche };
-  var best = null, reached = 0;
-  for (var i = 0; i < STORE_NICHES.length && Date.now() < deadline - 60000; i++) {
-    var n = STORE_NICHES[i];
-    var r = storeList_(n.words[0], cfg.from[0], cfg, 1);
-    if (!r.ok) { if (r.fatal) return { ok: false, message: r.message }; continue; }
-    reached++;
-    var seen = {}, score = 0, count = 0;
-    r.list.forEach(function (p) { var q = storeQuick_(p, cfg, seen); if (q) { seen[q.pid] = 1; count++; score += q.score; } });
-    if (count >= 5 && (!best || score > best.score)) best = { name: n.name, words: n.words, score: score, count: count };
-  }
-  if (!best) return { ok: false, message: reached ? 'Scout found no niche with enough products in stock in your price range. Try a wider Store price range.' : 'Scout could not reach CJ. It tries again later.' };
-  log_('Scout', 'good', 'Picked a niche for your store: ' + best.name + '. ' + best.count + ' of its top products have US stock and fit your price range.');
-  return { ok: true, niche: { name: best.name, words: best.words } };
-}
-
-function storeList_(word, from, cfg, page) {
-  var r = cj_('get', '/product/listV2?' + query_({ keyWord: word, page: page || 1, size: 50, countryCode: from, startSellPrice: 1,
-    endSellPrice: Math.max(5, Math.floor(cfg.costCap)), orderBy: 1, sort: 'desc', features: 'enable_category' }));
-  if (!r.ok) return r;
-  var list = [];
-  ((r.data && r.data.content) || []).forEach(function (c) { ((c && c.productList) || []).forEach(function (p) { list.push(p); }); });
-  return { ok: true, list: list };
-}
-
-// The quick look from search results. Lab does the careful check later.
-function storeQuick_(p, cfg, seen) {
-  var pid = str_(p.id || p.pid).trim();
-  if (!pid || seen[pid]) return null;
-  var name = str_(p.nameEn || p.productNameEn);
-  var cats = [p.oneCategoryName, p.twoCategoryName, p.threeCategoryName].map(str_).join(' / ');
-  if (blockedWord_(name + ' ' + cats, cfg.blocked) || STORE_BLOCKED_CATEGORIES.test(cats)) return null;
-  var cost = minNumber_(p.nowPrice || p.discountPrice || p.sellPrice);
-  if (!(cost > 0) || cost > cfg.costCap) return null;
-  if (p.warehouseInventoryNum !== undefined && p.warehouseInventoryNum !== null && Number(p.warehouseInventoryNum) < STORE.MIN_STOCK) return null;
-  var listed = Number(p.listedNum) || 0;
-  return { pid: pid, name: name.slice(0, 80), score: Math.log(1 + listed) + (Number(p.addMarkStatus) === 1 ? 0.3 : 0) };
-}
-
-function storeGather_(niche, cfg, cat, deadline, page) {
-  var seen = {}, pool = [];
-  cat.forEach(function (r) { seen[r.product] = 1; });
-  niche.words.slice(0, 3).forEach(function (w) {
-    cfg.from.forEach(function (f) {
-      if (Date.now() > deadline - 40000) return;
-      var r = storeList_(w, f, cfg, page || 1);
-      if (!r.ok) return;
-      r.list.forEach(function (p) { var q = storeQuick_(p, cfg, seen); if (q) { seen[q.pid] = 1; pool.push(q); } });
-    });
-  });
-  pool.sort(function (a, b) { return b.score - a.score; });
-  return pool.slice(0, STORE.CANDIDATES).map(function (q) { return { pid: q.pid, name: q.name }; });
-}
-
-// The careful check: stock in a US warehouse, delivery time, shipping cost, a price inside your range, profit, words.
-function storeLab_(cand, cfg) {
-  var q = cj_('get', '/product/query?' + query_({ pid: cand.pid }));
-  if (!q.ok) return q.retry || q.fatal ? { ok: false, reason: 'busy', detail: q.message } : { ok: false, reason: 'gone from CJ', detail: q.message };
-  var d = q.data || {};
-  var name = str_(d.productNameEn || cand.name), about = cleanAbout_(d.description), cats = str_(d.categoryName);
-  var bad = blockedWord_(name + ' ' + cats + ' ' + about, cfg.blocked);
-  if (bad) return { ok: false, reason: 'blocked word', detail: 'It mentions "' + bad + '".', title: name };
-  if (STORE_BLOCKED_CATEGORIES.test(cats)) return { ok: false, reason: 'restricted category', detail: 'Its category is ' + cats + '.', title: name };
-  var images = parseImages_(d.productImageSet, d.bigImage);
-  if (!images.length) return { ok: false, reason: 'no photos', title: name };
-  var variants = (d.variants || []).map(function (v) {
-    return { vid: str_(v.vid).trim(), name: variantName_(v, name), image: httpsUrl_(v.variantImage), cost: Number(v.variantSellPrice) || 0,
-      weight: Number(v.variantWeight) || 0, inv: invByCountry_(v.inventories) };
-  }).filter(function (v) { return v.vid && v.cost > 0; });
-  if (!variants.length) return { ok: false, reason: 'no options to buy', title: name };
-  if (variants.every(function (v) { return !Object.keys(v.inv).length; })) {
-    var inv = cj_('get', '/product/stock/getInventoryByPid?' + query_({ pid: cand.pid }));
-    if (inv.ok && inv.data) mergeInventory_(variants, inv.data.variantInventories);
-  }
-  var reason = 'low stock', detail = 'Not enough stock in a ' + cfg.from.join(' or ') + ' warehouse.';
-  for (var i = 0; i < cfg.from.length; i++) {
-    var from = cfg.from[i];
-    var stock = variants.filter(function (v) { return (v.inv[from] || 0) >= STORE.MIN_STOCK; })
-      .sort(function (a, b) { return b.inv[from] - a.inv[from]; });
-    if (!stock.length) continue;
-    var first = stock[0];
-    var pick = stock.filter(function (v) { return v.cost <= first.cost * 1.25 && v.cost >= first.cost * 0.8; }).slice(0, STORE.MAX_VARIANTS);
-    var heaviest = pick.reduce(function (a, b) { return b.weight > a.weight ? b : a; });
-    var fr = cj_('post', '/logistic/freightCalculate', { startCountryCode: from, endCountryCode: 'US', products: [{ quantity: 1, vid: heaviest.vid }] });
-    if (!fr.ok) { if (fr.retry || fr.fatal) return { ok: false, reason: 'busy', detail: fr.message }; continue; }
-    var proc = from === 'US' ? [1, 3] : [2, 5];
-    var opts = (fr.data || []).map(function (x) {
-      return { name: str_(x.logisticName), price: Number(x.logisticPrice), days: parseRange_(x.logisticAging, null) };
-    }).filter(function (x) { return x.name && x.price >= 0 && x.days && proc[1] + x.days[1] <= cfg.days; });
-    if (!opts.length) { reason = 'slow shipping'; detail = 'Shipping from ' + from + ' takes longer than your ' + cfg.days + '-day promise.'; continue; }
-    opts.sort(function (a, b) { return a.price - b.price || a.days[1] - b.days[1]; });
-    var ship = opts[0];
-    var cost = Math.max.apply(null, pick.map(function (v) { return v.cost; }));
-    var price = storePrice_(cost + ship.price, cfg);
-    if (price > cfg.priceMax) { reason = 'too expensive'; detail = 'It would cost ' + money_(price) + ', over your ' + money_(cfg.priceMax) + ' top price.'; continue; }
-    var profit = profitAt_(price, cost + ship.price);
-    if (profit < cfg.minProfit) { reason = 'low profit'; detail = 'Profit would be ' + money_(profit) + ', under your ' + money_(cfg.minProfit) + '.'; continue; }
-    return {
-      ok: true, pid: cand.pid, title: cleanTitle_(name), about: about, images: images.slice(0, 6), from: from, carrier: ship.name,
-      ship: round2_(ship.price), days: [proc[0] + ship.days[0], proc[1] + ship.days[1]], price: price,
-      variants: pick.map(function (v) {
-        return { vid: v.vid, name: pick.length > 1 ? v.name : '', image: v.image || images[0], cost: round2_(v.cost), profit: profitAt_(price, v.cost + ship.price) };
-      })
-    };
-  }
-  return { ok: false, reason: reason, detail: detail, title: name };
-}
-
-function storePrice_(landed, cfg) {
-  var p = Math.max(landed * 2.2, (landed + cfg.minProfit + STORE.FEE_FIXED) / (1 - STORE.FEE_RATE), cfg.priceMin);
-  var r = Math.ceil(p) - 0.01;
-  if (r < p - 1e-9) r += 1;
-  return round2_(r);
-}
-
-function profitAt_(price, landed) { return round2_(price - landed - (price * STORE.FEE_RATE + STORE.FEE_FIXED)); }
-
-function storeAddReady_(r, niche) {
-  appendStoreRows_('Store catalog', r.variants.map(function (v) {
-    return catalogArray_({ listing: v.vid, product: r.pid, status: 'ready', title: r.title, variant: v.name, cost: v.cost, shipping: r.ship,
-      price: r.price, profit: v.profit, from: r.from, carrier: r.carrier, days: r.days[0] + ' to ' + r.days[1], image: v.image, images: r.images,
-      about: r.about, niche: niche, note: 'Passed Lab: about ' + money_(v.profit) + ' profit per sale.' });
-  }));
-}
-
-function storeAddSkipped_(cand, r, niche, cfg) {
-  appendStoreRows_('Store catalog', [catalogArray_({ listing: cand.pid, product: cand.pid, status: 'skipped', title: cleanTitle_(r.title || cand.name),
-    niche: niche, note: 'Skipped (' + r.reason + ')' + (r.detail ? ': ' + r.detail : '.') })]);
-}
-
-// Once a week: anything sold out, gone, or now too expensive at CJ comes down.
-function storeRefresh_(cfg, deadline) {
-  var byPid = {}, retired = 0;
-  storeCatalog_().forEach(function (r) {
-    if (r.status !== 'listed' && r.status !== 'ready') return;
-    (byPid[r.product] = byPid[r.product] || []).push(r);
-  });
-  Object.keys(byPid).forEach(function (pid) {
-    if (Date.now() > deadline - 60000) return;
-    var rows = byPid[pid];
-    var q = cj_('get', '/product/query?' + query_({ pid: pid }));
-    if (!q.ok) {
-      if (q.code === 1602001 || q.code === 1602002) rows.forEach(function (r) { storeRetire_(r, 'CJ no longer sells it.'); retired++; });
-      return;
-    }
-    var vmap = {};
-    ((q.data && q.data.variants) || []).forEach(function (v) { vmap[str_(v.vid)] = v; });
-    rows.forEach(function (r) {
-      var v = vmap[r.listing];
-      if (!v) { storeRetire_(r, 'CJ no longer sells this option.'); retired++; return; }
-      var inv = invByCountry_(v.inventories)[r.from];
-      if (inv !== undefined && inv < 5) { storeRetire_(r, 'Sold out at CJ.'); retired++; return; }
-      var cost = Number(v.variantSellPrice);
-      if (cost > 0 && profitAt_(r.price, cost + r.shipping) < cfg.minProfit) {
-        storeRetire_(r, 'CJ raised its price to ' + money_(cost) + ', so profit would drop under ' + money_(cfg.minProfit) + '.'); retired++; return;
-      }
-      if (cost > 0 && Math.abs(cost - r.cost) >= 0.01) {
-        r.cost = round2_(cost); r.profit = profitAt_(r.price, cost + r.shipping);
-        saveCatalogRow_(r);
-      }
-    });
-  });
-  return retired;
-}
-
-function storeRetire_(r, why) {
-  if (r.status === 'listed' && r.link) stripe_('post', '/payment_links/' + encodeURIComponent(r.link), { active: false }, { mode: r.mode || storeMode_() });
-  r.status = 'retired'; r.note = 'Taken down: ' + why;
-  saveCatalogRow_(r);
-  log_('Lab', 'info', 'Took ' + r.title + (r.variant ? ' (' + r.variant + ')' : '') + ' off the store. ' + why);
-}
-
-/* ───────────────────────── listing on Stripe ───────────────────────── */
-
-// Gives each ready item (and each item listed in the other mode) a Stripe product, price and checkout link.
-function storeListReady_(mode, deadline) {
-  var url = props_().getProperty('STORE_URL') || '', listed = 0, err = '';
-  var rows = storeCatalog_().filter(function (r) { return r.status === 'ready' || (r.status === 'listed' && r.mode !== mode); });
-  for (var i = 0; i < rows.length && Date.now() < deadline - 10000; i++) {
-    var res = storeStripeListing_(rows[i], mode, url);
-    if (res.ok) { listed++; continue; }
-    err = res.message;
-    rows[i].note = 'Not listed yet: ' + res.message;
-    saveCatalogRow_(rows[i]);
-    if (res.stop) break;
-  }
-  return { listed: listed, message: err };
-}
-
-function storeStripeListing_(r, mode, url) {
-  var cents = Math.round(r.price * 100), days = parseRange_(r.days, [5, 10]);
-  var images = [];
-  [r.image].concat(r.images).forEach(function (u) { u = httpsUrl_(u); if (u && images.indexOf(u) < 0) images.push(u); });
-  var prodParams = { name: (r.title + (r.variant ? ' – ' + r.variant : '')).slice(0, 250), images: images.slice(0, 8),
-    default_price_data: { currency: 'usd', unit_amount: cents }, metadata: { oc: '1', listing: r.listing, pid: r.product } };
-  if (r.about) prodParams.description = r.about.replace(/\n+/g, ' · ').slice(0, 600);
-  var p = stripe_('post', '/products', prodParams, { mode: mode, idem: 'oc-prod-' + md5Hex_(mode + JSON.stringify(prodParams)) });
-  if (!p.ok) return { ok: false, message: p.message, stop: p.code === 401 || p.code === 403 };
-  var priceId = obj_(p.data.default_price) ? p.data.default_price.id : str_(p.data.default_price);
-  var linkParams = {
-    line_items: [{ price: priceId, quantity: 1, adjustable_quantity: { enabled: true, minimum: 1, maximum: STORE.MAX_QTY } }],
-    shipping_address_collection: { allowed_countries: ['US'] },
-    phone_number_collection: { enabled: true },
-    payment_method_types: ['card'],
-    custom_text: { submit: { message: 'Free shipping' + (r.from === 'US' ? ' from a US warehouse' : '') + '. Arrives in about ' + days[0] + '–' + days[1] + ' business days.' } },
-    inactive_message: 'Sorry, this item is not available right now.',
-    metadata: { oc: '1', listing: r.listing, pid: r.product, mode: mode }
-  };
-  if (url) linkParams.after_completion = { type: 'redirect', redirect: { url: url + '?thanks=1' } };
-  var l = stripe_('post', '/payment_links', linkParams, { mode: mode, idem: 'oc-link-' + md5Hex_(mode + JSON.stringify(linkParams)) });
-  if (!l.ok) return { ok: false, message: l.message, stop: l.code === 401 || l.code === 403 };
-  r.stripeProduct = str_(p.data.id); r.link = str_(l.data.id); r.url = httpsUrl_(l.data.url); r.mode = mode; r.status = 'listed';
-  r.note = 'Listed: about ' + money_(r.profit) + ' profit per sale.';
-  saveCatalogRow_(r);
-  return { ok: true };
-}
-
-/* ───────────────────────── the store page on GitHub Pages ───────────────────────── */
-
-function storePublish_() {
-  var p = props_(), repo = p.getProperty('STORE_GITHUB_REPO'), token = p.getProperty('STORE_GITHUB_TOKEN');
-  if (!repo || !token) return { ok: false, message: 'The store website is not connected yet (Store bot > Connect the store website).' };
-  var html = storeHtml_();
-  if (!html.ok) return html;
-  var a = ghPut_(repo, 'index.html', html.content, 'Update the store page', token);
-  if (!a.ok) return storePublishFailed_(a);
-  var b = ghPut_(repo, 'products.json', JSON.stringify(storeJson_(storeMode_()), null, 1) + '\n', 'Update the products', token);
-  if (!b.ok) return storePublishFailed_(b);
-  return { ok: true, changed: !a.unchanged || !b.unchanged };
-}
-
-function storePublishFailed_(r) {
-  var msg = r.code === 401 ? 'GitHub did not accept the token. It may have expired: make a new one, then use Store bot > Connect the store website.'
-    : 'GitHub said: ' + r.message;
-  if (storeFlag_('publish-error', 6)) log_(STORE.BOT, 'alert', 'Could not update the store page. ' + msg);
-  return { ok: false, code: r.code, message: msg };
-}
-
-function storeHtml_() {
-  var raw = '';
-  try { raw = HtmlService.createHtmlOutputFromFile('Store').getContent(); }
-  catch (e) { return { ok: false, message: 'The Store page file is missing. In Apps Script, add an HTML file named Store and paste Store.html into it.' }; }
-  if (raw.indexOf(STORE.PAGE_MARK) < 0) return { ok: false, message: 'The Store file in Apps Script is not the OrangeCat store page. Paste Store.html into it again.' };
-  return { ok: true, content: raw.split('OrangeCat.shop').join(escHtml_(siteName_(controls_()))) };
-}
-
-// Everything the page shows comes from this file. No customer data is ever in it.
-function storeJson_(mode) {
-  var c = controls_(), st = storeState_(), groups = {}, order = [];
-  storeCatalog_().forEach(function (r) {
-    if (r.status !== 'listed' || r.mode !== mode || !r.url) return;
-    var g = groups[r.product];
-    if (!g) {
-      g = groups[r.product] = { id: r.product, title: r.title, about: r.about, images: (r.images.length ? r.images : [r.image]).filter(Boolean).slice(0, 6),
-        price: r.price, days: parseRange_(r.days, [5, 10]), from: r.from, variants: [] };
-      order.push(r.product);
-    }
-    if (r.price > g.price) g.price = r.price;
-    g.variants.push({ id: r.listing, name: r.variant, image: r.image, buy: r.url });
-  });
-  var products = order.map(function (k) { return groups[k]; });
-  return {
-    v: 1,
-    store: { name: siteName_(c), email: storeEmail_(c), test: mode === 'test', open: !st.closed, niche: (st.niche && st.niche.name) || '',
-      returnsDays: 30, usOnly: products.every(function (p) { return p.from === 'US'; }) },
-    products: products
-  };
-}
-
-/* ───────────────────────── customer emails ───────────────────────── */
-
-// In test mode every customer email goes to you instead, marked [Test].
-function storeMail_(to, subject, paragraphs, mode) {
-  if (!to) return false;
-  var left = 100;
-  try { left = MailApp.getRemainingDailyQuota(); } catch (e) { left = 100; }
-  if (left < 2) return false;
-  var name = siteName_(controls_()), reply = storeEmail_();
-  var html = '<div style="font:15px/1.6 -apple-system,\'Segoe UI\',Roboto,Helvetica,Arial,sans-serif;color:#1d1714;max-width:540px">' +
-    paragraphs.map(function (p) { return '<p style="margin:0 0 14px">' + p + '</p>'; }).join('') +
-    '<p style="margin:22px 0 0;color:#6e6259">' + escHtml_(name) + '</p></div>';
-  var text = paragraphs.map(function (p) { return p.replace(/<br>/g, '\n').replace(/<[^>]+>/g, '').replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&#39;/g, "'"); }).join('\n\n') + '\n\n' + name;
-  var msg = { to: to, subject: (mode === 'test' ? '[Test] ' : '') + subject, htmlBody: html, body: text, name: name };
-  if (reply) msg.replyTo = reply;
-  MailApp.sendEmail(msg);
-  return true;
-}
-
-function storeMailConfirm_(o, row, s) {
-  var tz = tz_(controls_()), first = firstName_(s);
-  return storeMail_(storeCustomerEmail_(s, o.mode), 'Your order ' + o.order, [
-    'Hi' + (first ? ' ' + escHtml_(first) : '') + ',',
-    'Thanks for your order. Here are the details.',
-    '<b>Order ' + escHtml_(o.order) + '</b><br>' + escHtml_(o.item) + '<br>Total paid: ' + money_(o.paid),
-    'It ships from a ' + (row && row.from === 'CN' ? 'partner' : 'US') + ' warehouse and should arrive by ' + escHtml_(fmt_(o.promisedBy, tz, 'EEEE, MMM d')) +
-      '. We will email you the tracking number as soon as it ships.',
-    'Questions? Just reply to this email.'
-  ], o.mode);
-}
-
-function storeMailShipped_(o, s) {
-  var tz = tz_(controls_()), first = firstName_(s), link = httpsUrl_(o.trackingLink);
-  return storeMail_(storeCustomerEmail_(s, o.mode), o.order + ' is on its way', [
-    'Hi' + (first ? ' ' + escHtml_(first) : '') + ',',
-    'Good news: your order ' + escHtml_(o.order) + ' (' + escHtml_(o.item) + ') has shipped.',
-    'Tracking number: <b>' + escHtml_(o.tracking) + '</b>' + (link ? '<br><a href="' + escHtml_(link) + '">Track your package</a>' : '') +
-      '<br>The tracking page can take a day or two to show the first scan.',
-    'It should arrive by ' + escHtml_(fmt_(o.promisedBy, tz, 'EEEE, MMM d')) + '. Questions? Just reply to this email.'
-  ], o.mode);
-}
-
-function storeMailDelay_(o, s, newBy) {
-  var tz = tz_(controls_()), first = firstName_(s);
-  return storeMail_(storeCustomerEmail_(s, o.mode), 'An update on your order ' + o.order, [
-    'Hi' + (first ? ' ' + escHtml_(first) : '') + ',',
-    'Your order ' + escHtml_(o.order) + ' (' + escHtml_(o.item) + ') is taking longer than we promised. We are sorry about that.',
-    'Our new estimate is <b>' + escHtml_(fmt_(newBy, tz, 'EEEE, MMM d')) + '</b>.',
-    'If you would rather not wait, reply to this email and we will cancel it and refund you in full. If we do not hear from you, we will keep it moving and email you the tracking number as soon as it ships.'
-  ], o.mode);
-}
-
-function storeCustomerEmail_(s, mode) {
-  if (mode !== 'live') return ownerEmail_();
-  return str_(s && s.customer_details && s.customer_details.email).trim();
-}
-
-function firstName_(s) {
-  var n = str_((s && s.customer_details && s.customer_details.name) || (shippingOf_(s || {}) || {}).name || '').trim().split(/\s+/)[0] || '';
-  return /^[A-Za-zÀ-ÿ'’-]{1,20}$/.test(n) ? n.charAt(0).toUpperCase() + n.slice(1) : '';
-}
-
-function storeSession_(o) {
-  var r = stripe_('get', '/checkout/sessions/' + encodeURIComponent(o.session), null, { mode: o.mode });
-  return r.ok ? r.data : null;
-}
-
-/* ───────────────────────── Stripe, CJ and GitHub ───────────────────────── */
-
-function stripe_(method, path, params, opt) {
-  opt = opt || {};
-  var key = opt.key || stripeKey_(opt.mode || storeMode_());
-  if (!key) return { ok: false, code: 0, message: 'Stripe is not connected for ' + (opt.mode || storeMode_()) + ' mode.' };
-  var url = STORE.STRIPE + path, q = params ? form_(params) : '';
-  var o = { method: method, muteHttpExceptions: true, headers: { Authorization: 'Bearer ' + key, 'Stripe-Version': STORE.STRIPE_VERSION } };
-  if (opt.idem) o.headers['Idempotency-Key'] = opt.idem;
-  if (method === 'get') { if (q) url += (url.indexOf('?') < 0 ? '?' : '&') + q; }
-  else { o.contentType = 'application/x-www-form-urlencoded'; o.payload = q; }
-  var res;
-  try { res = UrlFetchApp.fetch(url, o); } catch (e) { return { ok: false, code: -1, message: 'Could not reach Stripe.' }; }
-  var code = res.getResponseCode(), data = {};
-  try { data = JSON.parse(res.getContentText() || '{}'); } catch (e) { data = {}; }
-  if (code >= 200 && code < 300) return { ok: true, code: code, data: data };
-  var err = (data && data.error) || {};
-  if (code === 401) return { ok: false, code: code, message: 'Stripe did not accept the key. It may have been deleted or rolled: make a new restricted key, then use Store bot > Connect Stripe.' };
-  return { ok: false, code: code, message: str_(err.message) || 'Stripe answered with code ' + code + '.', type: str_(err.type) };
-}
-
-// Every item of a Stripe list, a few pages at most.
-function stripeAll_(path, params, mode, pages) {
-  var out = [], after = null;
-  for (var i = 0; i < (pages || 3); i++) {
-    var q = merge_({ limit: 100 }, params);
-    if (after) q.starting_after = after;
-    var r = stripe_('get', path, q, { mode: mode });
-    if (!r.ok) throw new Error('Stripe would not list ' + ({ '/checkout/sessions': 'new payments', '/refunds': 'refunds', '/disputes': 'disputes', '/payouts': 'payouts' }[path] || path) + '. ' + r.message);
-    var data = (r.data && r.data.data) || [];
-    out = out.concat(data);
-    if (!r.data.has_more || !data.length) break;
-    after = data[data.length - 1].id;
-  }
-  return out;
-}
-
-// Stripe takes form fields with brackets: line_items[0][price]=...
-function form_(obj, prefix, out) {
-  out = out || [];
-  Object.keys(obj).forEach(function (k) {
-    var v = obj[k], name = prefix ? prefix + '[' + k + ']' : k;
-    if (v === undefined || v === null) return;
-    if (Array.isArray(v)) {
-      v.forEach(function (x, i) {
-        if (x !== null && typeof x === 'object') form_(x, name + '[' + i + ']', out);
-        else out.push(encodeURIComponent(name + '[' + i + ']') + '=' + encodeURIComponent(String(x)));
+    thumbs.hidden = pics.length < 2;
+    setPhoto(pics[0] || '');
+    var chips = $('pvChips');
+    chips.textContent = '';
+    var named = p.variants.length > 1 && p.variants.every(function (v) { return v.name; });
+    $('pvOpts').hidden = !named;
+    if (named) {
+      p.variants.forEach(function (v, i) {
+        var b = el('button', { type: 'button', 'aria-pressed': String(i === 0), text: v.name });
+        b.addEventListener('click', function () { choose(i); });
+        chips.appendChild(b);
       });
-    } else if (typeof v === 'object') form_(v, name, out);
-    else out.push(encodeURIComponent(name) + '=' + encodeURIComponent(String(v)));
-  });
-  return out.join('&');
-}
-
-var CJ_LAST_CALL = 0;
-
-function cjWait_() {
-  var wait = STORE.CJ_GAP_MS - (Date.now() - CJ_LAST_CALL);
-  if (wait > 0) Utilities.sleep(wait);
-  CJ_LAST_CALL = Date.now();
-}
-
-function cj_(method, path, body, retried) {
-  if (!props_().getProperty('STORE_CJ_KEY')) return { ok: false, code: 0, message: 'CJdropshipping is not connected.' };
-  var tok = cjToken_();
-  if (!tok.ok) return tok;
-  cjWait_();
-  var o = { method: method, muteHttpExceptions: true, headers: { 'CJ-Access-Token': tok.token } };
-  if (body) { o.contentType = 'application/json'; o.payload = JSON.stringify(body); }
-  var res;
-  try { res = UrlFetchApp.fetch(STORE.CJ + path, o); } catch (e) { return { ok: false, code: -1, retry: true, message: 'Could not reach CJ.' }; }
-  var r = cjResult_(res);
-  if (r.expired && !retried) { props_().deleteProperty('STORE_CJ_TOKEN'); return cj_(method, path, body, true); }
-  return r;
-}
-
-function cjResult_(res) {
-  var http = res.getResponseCode(), text = res.getContentText() || '', data = null;
-  try { data = JSON.parse(text); } catch (e) { data = null; }
-  var code = data && data.code !== undefined ? Number(data.code) : http;
-  var msg = str_(data && data.message) || 'CJ answered with code ' + http + '.';
-  if (/ip limit/i.test(text)) return { ok: false, code: code, retry: true, ipLimit: true, message: 'CJ turned the bot away because too many CJ accounts used the same Google server today. A later try usually works.' };
-  if (http === 429 || code === 429 || code === 1600200) return { ok: false, code: code, retry: true, message: 'CJ asked the bot to slow down.' };
-  if (code === 1600014) return { ok: false, code: code, fatal: true, message: 'CJ paused API access for your account after 30 days without orders. Turn it back on in CJ: My CJ > Authorization > API.' };
-  if (code === 1600001 || http === 401) return { ok: false, code: code, expired: true, message: 'CJ did not accept the access token.' };
-  if (http >= 200 && http < 300 && data && data.result !== false && (code === 200 || data.success === true || data.result === true)) return { ok: true, code: code, data: data.data };
-  return { ok: false, code: code, message: msg };
-}
-
-function cjToken_() {
-  var t = jsonProp_('STORE_CJ_TOKEN', null), now = now_().getTime();
-  var until = function (iso, got, days) { var x = Date.parse(iso); return isFinite(x) ? x : (got || 0) + days * 86400e3; };
-  if (t && t.accessToken && until(t.accessTokenExpiryDate, t.got, 7) - now > 86400e3) return { ok: true, token: t.accessToken };
-  if (t && t.refreshToken && until(t.refreshTokenExpiryDate, t.got, 30) - now > 3600e3) {
-    var r = cjAuth_('/authentication/refreshAccessToken', { refreshToken: t.refreshToken });
-    if (r.ok) { props_().setProperty('STORE_CJ_TOKEN', JSON.stringify(r.token)); return { ok: true, token: r.token.accessToken }; }
+    }
+    var about = $('pvAbout');
+    about.textContent = '';
+    String(p.about || '').split('\n').filter(Boolean).forEach(function (line) { about.appendChild(el('li', { text: line })); });
+    var d = p.days || [5, 10];
+    $('pvEta').textContent = '';
+    // The same date the order email promises: the slowest delivery plus two business days of slack.
+    $('pvEta').appendChild(el('b', { text: 'Arrives by ' + dayText(addBusinessDays(d[1] + 2)) }));
+    $('pvEta').appendChild(document.createTextNode(' if you order today. It ships ' + (p.from === 'US' ? 'from a US warehouse' : 'from our partner warehouse') +
+      ' and usually takes ' + d[0] + '–' + d[1] + ' business days, with tracking by email.'));
+    $('pvFine').textContent = '';
+    $('pvFine').appendChild(document.createTextNode('Arrived damaged or wrong? We replace it or refund you, no need to send it back. '));
+    $('pvFine').appendChild(el('a', { href: '#returns', text: 'Returns and refunds' }));
+    choose(0);
+    show('product');
   }
-  var g = cjAuth_('/authentication/getAccessToken', { apiKey: props_().getProperty('STORE_CJ_KEY') });
-  if (!g.ok) return g;
-  props_().setProperty('STORE_CJ_TOKEN', JSON.stringify(g.token));
-  return { ok: true, token: g.token.accessToken };
-}
 
-function cjAuth_(path, body) {
-  cjWait_();
-  var res;
-  try { res = UrlFetchApp.fetch(STORE.CJ + path, { method: 'post', contentType: 'application/json', payload: JSON.stringify(body), muteHttpExceptions: true }); }
-  catch (e) { return { ok: false, code: -1, retry: true, message: 'Could not reach CJ.' }; }
-  var r = cjResult_(res);
-  if (!r.ok) return r.expired ? { ok: false, code: r.code, message: 'CJ did not accept the key.' } : r;
-  var d = r.data || {};
-  if (!d.accessToken) return { ok: false, message: 'CJ sent no access token.' };
-  return { ok: true, token: { accessToken: d.accessToken, accessTokenExpiryDate: d.accessTokenExpiryDate, refreshToken: d.refreshToken,
-    refreshTokenExpiryDate: d.refreshTokenExpiryDate, got: now_().getTime() } };
-}
-
-function cjBalance_() {
-  var r = cj_('get', '/shopping/pay/getBalance');
-  if (!r.ok) return r;
-  var a = Number(r.data && r.data.amount);
-  if (!isFinite(a)) return { ok: false, message: 'CJ did not send a balance.' };
-  return { ok: true, amount: round2_(a) };
-}
-
-function gh_(method, path, body, token) {
-  token = token || props_().getProperty('STORE_GITHUB_TOKEN') || '';
-  var o = { method: method, muteHttpExceptions: true, headers: { Authorization: 'Bearer ' + token, Accept: 'application/vnd.github+json', 'X-GitHub-Api-Version': '2022-11-28' } };
-  if (body) { o.contentType = 'application/json'; o.payload = JSON.stringify(body); }
-  var res;
-  try { res = UrlFetchApp.fetch(STORE.GITHUB + path, o); } catch (e) { return { ok: false, code: -1, message: 'Could not reach GitHub.' }; }
-  var code = res.getResponseCode(), data = null;
-  try { data = JSON.parse(res.getContentText() || 'null'); } catch (e) { data = null; }
-  if (code >= 200 && code < 300) return { ok: true, code: code, data: data };
-  return { ok: false, code: code, message: str_(data && data.message) || 'GitHub answered with code ' + code + '.' };
-}
-
-// Writes one file in the repository, only if it changed. Commits are signed by the bot, never with your name or email.
-function ghPut_(repo, path, content, message, token) {
-  var api = '/repos/' + repo + '/contents/' + path.split('/').map(encodeURIComponent).join('/');
-  var b64 = Utilities.base64Encode(content, Utilities.Charset.UTF_8), res = null;
-  for (var attempt = 0; attempt < 2; attempt++) {
-    var cur = gh_('get', api, null, token);
-    if (!cur.ok && cur.code !== 404) return cur;
-    if (cur.ok && str_(cur.data && cur.data.content).replace(/\s/g, '') === b64) return { ok: true, unchanged: true };
-    var body = { message: message, content: b64, committer: { name: 'OrangeCat store bot', email: 'store-bot@orangecat.invalid' },
-      author: { name: 'OrangeCat store bot', email: 'store-bot@orangecat.invalid' } };
-    if (cur.ok && cur.data && cur.data.sha) body.sha = cur.data.sha;
-    res = gh_('put', api, body, token);
-    if (res.ok) return { ok: true };
-    if (res.code !== 409 && res.code !== 422) return res;   // the file changed underneath: read it again and retry once
+  function setPhoto(u) {
+    var i = $('pvImg');
+    if (u) i.src = u; else i.removeAttribute('src');
+    i.alt = current ? current.title : '';
+    Array.prototype.forEach.call($('pvThumbs').children, function (b) { b.setAttribute('aria-pressed', String(b.firstChild && b.firstChild.src === u)); });
   }
-  return res;
-}
 
-/* ───────────────────────── the store tabs ───────────────────────── */
+  function choose(i) {
+    chosen = i;
+    var v = current.variants[i], buy = $('pvBuy');
+    Array.prototype.forEach.call($('pvChips').children, function (b, j) { b.setAttribute('aria-pressed', String(j === i)); });
+    if (v.image && safeImg(v.image)) setPhoto(safeImg(v.image));
+    var link = safeBuy(v.buy), open = data.store.open && !!link;
+    buy.textContent = open ? 'Buy now – ' + money(current.price) : data.store.open ? 'Not available right now' : 'The shop is closed for now';
+    if (open) { buy.href = link; buy.removeAttribute('aria-disabled'); }
+    else { buy.removeAttribute('href'); buy.setAttribute('aria-disabled', 'true'); }
+  }
 
-function storeRows_(name) {
-  var sh = ss_().getSheetByName(name);
-  if (!sh) return [];
-  var n = sh.getLastRow() - 1;
-  if (n < 1) return [];
-  return sh.getRange(2, 1, n, STORE_HEAD[name].length).getValues();
-}
+  /* ── help pages ── */
+  function mail() { var e = data && data.store.email; return e ? el('a', { href: 'mailto:' + e, text: e }) : el('span', { text: 'the address on our Contact page' }); }
+  function para(parts, cls) { var p = el('p', cls ? { cls: cls } : {}); parts.forEach(function (x) { p.appendChild(typeof x === 'string' ? document.createTextNode(x) : x); }); return p; }
 
-function storeCatalog_() {
-  return storeRows_('Store catalog').map(function (r, i) {
-    return { row: i + 2, listing: str_(r[0]).trim(), product: str_(r[1]).trim(), status: str_(r[2]).trim().toLowerCase(), title: str_(r[3]),
-      variant: str_(r[4]), cost: Number(r[5]) || 0, shipping: Number(r[6]) || 0, price: Number(r[7]) || 0, profit: Number(r[8]) || 0,
-      from: str_(r[9]).trim().toUpperCase() || 'US', carrier: str_(r[10]), days: str_(r[11]), image: httpsUrl_(r[12]), images: jsonList_(r[13]),
-      about: str_(r[14]), stripeProduct: str_(r[15]).trim(), link: str_(r[16]).trim(), url: httpsUrl_(r[17]), mode: str_(r[18]).trim().toLowerCase(),
-      niche: str_(r[19]), updated: toDate_(r[20]), note: str_(r[21]) };
-  }).filter(function (x) { return x.listing; });
-}
-
-function storeCatalogMap_() {
-  var m = {};
-  storeCatalog_().forEach(function (r) { if (r.status !== 'skipped') m[r.listing] = r; });
-  return m;
-}
-
-function storeProductCount_(rows) {
-  var p = {};
-  rows.forEach(function (r) { if (r.status === 'listed' || r.status === 'ready') p[r.product] = 1; });
-  return Object.keys(p).length;
-}
-
-function catalogArray_(x) {
-  return [idText_(x.listing), idText_(x.product), x.status || '', safe_(x.title), idText_(x.variant), round2_(x.cost), round2_(x.shipping), round2_(x.price),
-    round2_(x.profit), x.from || '', safe_(x.carrier), safe_(x.days), safe_(x.image), safe_(JSON.stringify(x.images || [])), safe_(x.about),
-    safe_(x.stripeProduct), safe_(x.link), safe_(x.url), x.mode || '', safe_(x.niche), now_(), safe_(x.note)];
-}
-
-function saveCatalogRow_(r) {
-  sheet_('Store catalog').getRange(r.row, 1, 1, STORE_HEAD['Store catalog'].length).setValues([catalogArray_(r)]);
-}
-
-function storeOrders_() {
-  return storeRows_('Store orders').map(function (r, i) {
-    var n = function (v) { return v === '' || v === null || v === undefined ? null : Number(v); };
-    return { row: i + 2, order: str_(r[0]).trim(), session: str_(r[1]).trim(), mode: str_(r[2]).trim() || 'test', placed: toDate_(r[3]),
-      status: str_(r[4]).trim().toLowerCase(), listing: str_(r[5]).trim(), item: str_(r[6]), qty: Number(r[7]) || 1, paid: Number(r[8]) || 0,
-      fee: n(r[9]), payment: str_(r[10]).trim(), shipBy: toDate_(r[11]), promisedBy: toDate_(r[12]), cjOrder: str_(r[13]).trim(),
-      cjShipment: str_(r[14]).trim(), supplierCost: n(r[15]), supplierShip: n(r[16]), tracking: str_(r[17]).trim(), trackingLink: str_(r[18]).trim(),
-      emails: str_(r[19]), updated: toDate_(r[20]), note: str_(r[21]) };
-  }).filter(function (o) { return o.order && o.session; });
-}
-
-function orderArray_(o) {
-  var m = function (v) { return v === null || v === undefined || v === '' ? '' : round2_(v); };
-  return [idText_(o.order), idText_(o.session), o.mode, o.placed || '', o.status, idText_(o.listing), safe_(o.item), o.qty, round2_(o.paid), m(o.fee),
-    idText_(o.payment), o.shipBy || '', o.promisedBy || '', idText_(o.cjOrder), idText_(o.cjShipment), m(o.supplierCost), m(o.supplierShip),
-    idText_(o.tracking), safe_(o.trackingLink), safe_(o.emails), now_(), safe_(o.note)];
-}
-
-function storeAppendOrder_(o) {
-  var sh = sheet_('Store orders');
-  var row = sh.getLastRow() + 1;
-  sh.getRange(row, 1, 1, STORE_HEAD['Store orders'].length).setValues([orderArray_(o)]);
-  o.row = row;
-  o.updated = now_();
-}
-
-function storeSaveOrder_(o) {
-  sheet_('Store orders').getRange(o.row, 1, 1, STORE_HEAD['Store orders'].length).setValues([orderArray_(o)]);
-  o.updated = now_();
-}
-
-// Changes an order, keeps the dashboard's copy in step, and notes it in the journal when there is something to say.
-function storeUpdate_(o, ch, level, message) {
-  merge_(o, ch);
-  storeSaveOrder_(o);
-  var h = { site: STORE.SITE, order: o.order, status: STORE_TO_HUB[o.status] || 'paid', note: o.status === 'problem' || o.status === 'held' ? o.note : '' };
-  if (ch.promisedBy) h.promisedBy = ch.promisedBy;
-  if (ch.tracking) h.tracking = ch.tracking;
-  if (ch.cjOrder && !/^TEST-/.test(ch.cjOrder)) h.supplierOrder = ch.cjOrder;
-  if (ch.supplierCost !== undefined && ch.supplierCost !== null && o.status === 'ordered') h.cost = ch.supplierCost;
-  hubOrder_(h);
-  if (message) log_(STORE.BOT, level || 'info', message);
-}
-
-function storeRemoveTestOrders_() {
-  var sh = sheet_('Store orders'), vals = storeRows_('Store orders'), n = STORE_HEAD['Store orders'].length;
-  if (!vals.length) return;
-  var keep = vals.filter(function (r) { return str_(r[2]).trim() === 'live'; }).map(function (r) {
-    return r.map(function (v, i) { return [0, 1, 5, 10, 13, 14, 17].indexOf(i) >= 0 ? idText_(v) : typeof v === 'string' ? safe_(v) : v; });
-  });
-  if (keep.length === vals.length) return;
-  sh.getRange(2, 1, vals.length, n).clearContent();
-  if (keep.length) sh.getRange(2, 1, keep.length, n).setValues(keep);
-}
-
-function appendStoreRows_(name, rows) {
-  if (!rows.length) return;
-  var sh = sheet_(name);
-  sh.getRange(sh.getLastRow() + 1, 1, rows.length, STORE_HEAD[name].length).setValues(rows);
-}
-
-/* ───────────────────────── settings and state ───────────────────────── */
-
-function storeMode_() { return props_().getProperty('STORE_MODE') === 'live' ? 'live' : 'test'; }
-function stripeKey_(mode) { return props_().getProperty(mode === 'live' ? 'STORE_STRIPE_KEY_LIVE' : 'STORE_STRIPE_KEY_TEST') || ''; }
-function storeState_() { return jsonProp_('STORE_STATE', {}); }
-function saveStoreState_(st) { props_().setProperty('STORE_STATE', JSON.stringify(st)); }
-// The 10-minute check saves only what it owns, so a product search running at the same time keeps its progress.
-function saveTickState_(st) {
-  var fresh = storeState_();
-  ['lastPoll_test', 'lastPoll_live', 'lastTrack', 'lastMoney', 'lastMoney_test', 'lastMoney_live', 'closed'].forEach(function (k) {
-    if (st[k] !== undefined) fresh[k] = st[k];
-  });
-  saveStoreState_(fresh);
-}
-function storeEmail_(c) { return String(ctl_(c || controls_(), 'Store email', '')).trim(); }
-function ownerEmail_() { try { return Session.getEffectiveUser().getEmail() || ''; } catch (e) { return ''; } }
-
-function storeCfg_(c) {
-  c = c || controls_();
-  var range = String(ctl_(c, 'Store price range ($)', '15-60')).match(/(\d+(?:\.\d+)?)\D+(\d+(?:\.\d+)?)/);
-  var lo = range ? Number(range[1]) : 15, hi = range ? Number(range[2]) : 60;
-  if (lo > hi) { var t = lo; lo = hi; hi = t; }
-  var from = String(ctl_(c, 'Store ships from', 'US')).toUpperCase().split(/[^A-Z]+/).filter(function (x) { return x === 'US' || x === 'CN'; });
-  var niche = String(ctl_(c, 'Store niche', 'auto')).trim();
-  return {
-    maxProducts: clamp_(Math.floor(Number(ctl_(c, 'Store products', 12)) || 12), 1, 40),
-    priceMin: lo, priceMax: hi, costCap: hi / 2.2,
-    minProfit: Math.max(1, Number(ctl_(c, 'Store profit per sale ($)', 8)) || 8),
-    days: clamp_(Number(ctl_(c, 'Store delivery days', 10)) || 10, 3, 30),
-    from: from.length ? from.filter(function (x, i) { return from.indexOf(x) === i; }) : ['US'],
-    maxPerOrder: Math.max(1, Number(ctl_(c, 'Store max per order ($)', 40)) || 40),
-    nicheWords: /^auto$/i.test(niche) || !niche ? [] : niche.split(',').map(function (w) { return w.trim(); }).filter(Boolean).slice(0, 3),
-    blocked: String(ctl_(c, 'Store blocked words', '')).split(',').map(function (w) { return w.trim(); }).filter(Boolean)
+  var PAGES = {
+    shipping: function (s) { return ['Shipping', [
+      para(['We ship to addresses in the United States, and shipping is always free. The price you see is the price you pay for the item and its delivery.'], 'lead'),
+      el('h2', { text: 'When it arrives' }),
+      para(['Each product shows a delivery date before you buy. Most orders leave ' + (s.usOnly ? 'a US warehouse' : 'the warehouse') + ' within 1 to 3 business days.']),
+      para(['As soon as your order ships, we email you a tracking number.']),
+      el('h2', { text: 'If it runs late' }),
+      para(['If your order is going to miss its date, we email you a new date before the first one passes. You can then cancel for a full refund, or wait.'])
+    ]]; },
+    returns: function (s) { return ['Returns and refunds', [
+      para(['Arrived damaged, broken, or not what you ordered? Email ', mail(), ' within ' + (s.returnsDays || 30) + ' days with your order number and a photo. We send a replacement or a full refund, and you do not need to send anything back.'], 'lead'),
+      el('h2', { text: 'Changed your mind' }),
+      para(['You can cancel for a full refund any time before your order ships. Just reply to your order email.']),
+      para(['After it arrives, email us within ' + (s.returnsDays || 30) + ' days and we send return instructions. Once the unused item is back with us, we refund the price you paid. Return postage is yours to pay, unless the item was damaged or wrong.']),
+      el('h2', { text: 'Refunds' }),
+      para(['Refunds go back to the card you paid with. Banks usually take 5 to 10 business days to show them.'])
+    ]]; },
+    privacy: function () { return ['Privacy', [
+      para(['We collect only what it takes to get your order to you, and we never sell it.'], 'lead'),
+      el('h2', { text: 'What we collect' }),
+      para(['When you buy, you type your name, email, phone, shipping address and card on the Stripe checkout page. Stripe handles your card. We never see the card number.']),
+      el('h2', { text: 'How we use it' }),
+      para(['Your name, address and phone go to our fulfillment partner so they can ship your order. Your email gets order updates from us. We do not use it for ads, and we do not sell or share it for marketing.']),
+      el('h2', { text: 'This website' }),
+      para(['This site sets no cookies and has no trackers. It is hosted by GitHub Pages, and product photos load from our supplier’s image servers. Like any web host, they may log visits.']),
+      el('h2', { text: 'Your choices' }),
+      para(['To see or delete what we keep about you, email ', mail(), '.'])
+    ]]; },
+    terms: function () { return ['Terms', [
+      para(['Prices are in US dollars and include delivery.'], 'lead'),
+      para(['Product photos come from our suppliers, so colors can look a little different on your screen.']),
+      para(['If an item turns out to be unavailable after you order, we refund you in full right away.']),
+      para(['Each product page shows our delivery estimate. If we are going to miss it, we email you a new date and the choice to cancel for a full refund.']),
+      para(['For anything else, email ', mail(), '. We answer every message.'])
+    ]]; },
+    contact: function () { return ['Contact', [
+      para(['Email ', mail(), '. We answer every message.'], 'lead'),
+      para(['If it is about an order, include your order number from your confirmation email. It looks like OC-1001.'])
+    ]]; },
+    thanks: function () { return ['Thank you. Your order is in.', [
+      para(['A confirmation email is on its way. If you do not see it in a few minutes, check your spam folder.'], 'lead'),
+      para(['We email you the tracking number as soon as your order ships. Questions? Reply to that email, or write to ', mail(), '.']),
+      para([el('a', { href: '#/', text: 'Back to the shop' })])
+    ]]; }
   };
-}
 
-function storeDue_(iso, ms) { return !iso || now_().getTime() - Date.parse(iso) >= ms; }
-
-// Remembers that something was announced, so the journal and Discord hear about it once, not every 10 minutes.
-function storeFlag_(key, hours) {
-  var f = jsonProp_('STORE_FLAGS', {}), now = now_().getTime();
-  Object.keys(f).forEach(function (k) { if (now - Date.parse(f[k]) > 8 * 86400e3) delete f[k]; });
-  var fresh = !f[key] || now - Date.parse(f[key]) > (hours || 24) * 3600e3;
-  if (fresh) f[key] = now_().toISOString();
-  props_().setProperty('STORE_FLAGS', JSON.stringify(f));
-  return fresh;
-}
-
-/* ───────────────────────── small helpers ───────────────────────── */
-
-function askText_(title, text) {
-  var ui = SpreadsheetApp.getUi();
-  var r = ui.prompt(title, text, ui.ButtonSet.OK_CANCEL);
-  if (r.getSelectedButton() !== ui.Button.OK) return null;
-  return String(r.getResponseText() || '').trim();
-}
-
-function query_(o) {
-  return Object.keys(o).filter(function (k) { return o[k] !== undefined && o[k] !== null && o[k] !== ''; })
-    .map(function (k) { return encodeURIComponent(k) + '=' + encodeURIComponent(String(o[k])); }).join('&');
-}
-
-function obj_(v) { return v && typeof v === 'object' ? v : null; }
-function clamp_(n, lo, hi) { return Math.min(hi, Math.max(lo, n)); }
-function num_() {
-  for (var i = 0; i < arguments.length; i++) {
-    var v = arguments[i];
-    if (v !== undefined && v !== null && v !== '' && isFinite(Number(v))) return round2_(Number(v));
+  function renderPage(name) {
+    var made = PAGES[name](data ? data.store : {});
+    var body = $('pageBody');
+    body.textContent = '';
+    body.appendChild(el('h1', { text: made[0] }));
+    made[1].forEach(function (n) { body.appendChild(n); });
+    document.title = made[0] + ' | ' + (data ? data.store.name : document.title);
+    show('page');
   }
-  return null;
-}
 
-function addFlag_(flags, f) {
-  var list = str_(flags).split(',').map(function (x) { return x.trim(); }).filter(Boolean);
-  if (list.indexOf(f) < 0) list.push(f);
-  return list.join(',');
-}
-
-// "4-8", "4 to 8", "7" -> [4, 8], [4, 8], [7, 7]
-function parseRange_(s, fallback) {
-  var m = str_(s).match(/\d+(?:\.\d+)?/g);
-  if (!m) return fallback;
-  var a = Number(m[0]), b = Number(m[1] === undefined ? m[0] : m[1]);
-  return [Math.min(a, b), Math.max(a, b)];
-}
-
-function minNumber_(s) {
-  var m = str_(s).match(/\d+(?:\.\d+)?/g);
-  return m ? Math.min.apply(null, m.map(Number)) : NaN;
-}
-
-function addBusinessDays_(d, n, tz) {
-  var t = new Date(d.getTime()), added = 0;
-  while (added < n) {
-    t = new Date(t.getTime() + 86400000);
-    if (Number(fmt_(t, tz, 'u')) <= 5) added++;   // 1 = Monday ... 7 = Sunday
+  function route() {
+    var h = decodeURIComponent(location.hash.replace(/^#\/?/, ''));
+    if (h.indexOf('p/') === 0 && data) return renderProduct(h.slice(2));
+    if (PAGES[h]) return renderPage(h);
+    if (data) renderHome();
+    show('home');
   }
-  return t;
-}
 
-function titleCase_(s) { s = str_(s).trim(); return s.charAt(0).toUpperCase() + s.slice(1); }
-
-function httpsUrl_(u) {
-  u = str_(u).trim();
-  if (/^\/\//.test(u)) u = 'https:' + u;
-  if (/^http:\/\//i.test(u)) u = 'https://' + u.slice(7);
-  return /^https:\/\/[^\s"'<>\\]+$/i.test(u) ? u : '';
-}
-
-function jsonList_(v) {
-  try { var x = JSON.parse(str_(v) || '[]'); return Array.isArray(x) ? x.map(httpsUrl_).filter(Boolean) : []; } catch (e) { return []; }
-}
-
-function md5Hex_(s) {
-  return Utilities.computeDigest(Utilities.DigestAlgorithm.MD5, s, Utilities.Charset.UTF_8)
-    .map(function (b) { return ('0' + (b & 255).toString(16)).slice(-2); }).join('');
-}
-
-function parseImages_(set, big) {
-  var list = [];
-  if (Array.isArray(set)) list = set.slice();
-  else if (typeof set === 'string' && set.trim()) {
-    try { var j = JSON.parse(set); list = Array.isArray(j) ? j : []; } catch (e) { list = set.split(/[,;\s]+/); }
-  }
-  if (big) list.unshift(big);
-  var out = [];
-  list.forEach(function (u) { u = httpsUrl_(u); if (u && out.indexOf(u) < 0) out.push(u); });
-  return out.slice(0, 8);
-}
-
-function invByCountry_(list) {
-  var out = {};
-  (list || []).forEach(function (x) {
-    var cc = str_(x && x.countryCode).toUpperCase();
-    if (!cc) return;
-    var n = Number(x.totalInventory);
-    if (!isFinite(n)) n = (Number(x.cjInventory) || 0) + (Number(x.factoryInventory) || 0);
-    out[cc] = (out[cc] || 0) + n;
-  });
-  return out;
-}
-
-function mergeInventory_(variants, list) {
-  var by = {};
-  (list || []).forEach(function (x) { by[str_(x && x.vid)] = invByCountry_(x && (x.inventory || x.inventories)); });
-  variants.forEach(function (v) { if (by[v.vid]) v.inv = by[v.vid]; });
-}
-
-function variantName_(v, productName) {
-  var k = str_(v.variantKey).trim();
-  if (k && k.length <= 30) return k.replace(/\s*[-_]\s*/g, ' / ');
-  var n = str_(v.variantNameEn).replace(productName, '').trim();
-  return (n || str_(v.variantSku)).slice(0, 30);
-}
-
-// Supplier titles are stuffed with search words. Keep the first few real ones.
-function cleanTitle_(s) {
-  s = str_(s).replace(/<(script|style)\b[\s\S]*?<\/\1\s*>/gi, ' ').replace(/<[^>]*>/g, ' ').replace(/[\[\]{}()【】|]/g, ' ').replace(/\s+/g, ' ').trim();
-  s = s.replace(/\b(new|hot|sale|creative|fashion|cross[- ]border|amazon|ebay|wish|aliexpress|tiktok|best|selling|bestselling|best-selling|free shipping|dropshipping|wholesale|factory|direct|20[12]\d)\b/gi, ' ')
-    .replace(/\s+/g, ' ').trim();
-  var words = s.split(' ').slice(0, 8);
-  s = words.join(' ').replace(/[\s,;:\-–]+$/, '').replace(/^[\s,;:\-–]+/, '');
-  return titleCase_(s) || 'Product';
-}
-
-// A few plain lines about the product, from the supplier's description. No links, no packing lists.
-function cleanAbout_(html) {
-  var t = str_(html).replace(/<(script|style)\b[\s\S]*?<\/\1\s*>/gi, ' ').replace(/<(br|\/p|\/div|\/li|\/h\d)[^>]*>/gi, '\n').replace(/<[^>]+>/g, ' ')
-    .replace(/&nbsp;/g, ' ').replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&#39;|&apos;/g, "'").replace(/&quot;/g, '"');
-  var lines = t.split(/\n+/).map(function (l) { return l.replace(/\s+/g, ' ').trim(); }).filter(function (l) {
-    return l.length > 2 && l.length <= 140 && !/:$/.test(l) && !/https?:\/\/|www\./i.test(l) &&
-      !/^(note|notes|package|packing|packing list|size chart|product image|picture|image|due to|please allow|1 ?inch)/i.test(l);
-  });
-  return lines.slice(0, 6).join('\n');
-}
-
-// Whole-word match, so "pill" never blocks "pillow" and "stun" never blocks "stunning".
-function blockedWord_(text, extra) {
-  var t = ' ' + str_(text).toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g, '').replace(/[^a-z0-9:]+/g, ' ') + ' ';
-  var list = STORE_BLOCKED.concat(extra || []);
-  for (var i = 0; i < list.length; i++) {
-    var w = ' ' + String(list[i]).toLowerCase().replace(/[^a-z0-9:]+/g, ' ').trim() + ' ';
-    if (w.trim() && t.indexOf(w) >= 0) return list[i];
-  }
-  return '';
-}
+  if (/[?&]thanks=1/.test(location.search)) history.replaceState(null, '', location.pathname + '#thanks');
+  window.addEventListener('hashchange', route);
+  fetch('products.json?t=' + Date.now(), { cache: 'no-store' })
+    .then(function (r) { if (!r.ok) throw new Error(r.status); return r.json(); })
+    .then(function (j) {
+      data = j;
+      data.store = data.store || { open: true };
+      data.products = (data.products || []).filter(function (p) { return p && p.id && p.variants && p.variants.length; });
+      $('testbar').hidden = !data.store.test;
+      if (data.store.name) $('brandName').textContent = data.store.name;
+      route();
+    })
+    .catch(function () { $('state').textContent = 'The shop could not load. Please refresh the page.'; route(); });
+})();
+</script>
+</body>
+</html>
